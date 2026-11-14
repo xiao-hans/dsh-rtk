@@ -2,7 +2,7 @@
 
 ## 1. 定位与背景
 
-`@dsh-external/dsh-rtk`：DSH Cordis 插件，把 agent 的 shell 命令自动经 RTK（Rust Token Killer，上游 github.com/rtk-ai/rtk）改写压缩以省 token。仓库归 xiao-hans（本机 HANXIAO）所有。RTK 只是可选依赖：rtk 二进制缺席时插件必须退化为无操作，绝不阻塞任何命令。
+`@xiao-hans/dsh-rtk`：DSH Cordis 插件，把 agent 的 shell 命令自动经 RTK（Rust Token Killer，上游 github.com/rtk-ai/rtk）改写压缩以省 token。仓库归 xiao-hans（本机 HANXIAO）所有。RTK 只是可选依赖：rtk 二进制缺席时插件必须退化为无操作，绝不阻塞任何命令。
 
 **双模设计（v0.3.0 起）**：
 - **有 shell 工具的 profile**（dsh-ops 的 `ops_bash`、preset 的 `pwsh` 等）：挂 `tools/pre-execute` 事件，对目标 shell 工具的 `exec.arguments` 做引用替换式改写（决策交给 `rtk rewrite`）；DSH 0.2.1-rc.2 契约：参数对象深冻结、`exec` 本体仅在 `notifyResult` 后冻结，故只能换引用，会话日志保留原命令；工具定义原样保留，不重注册、不遮蔽（`pwsh` 除外，见 §3）。

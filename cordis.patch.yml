@@ -6,5 +6,5 @@
 # keep their tool surface untouched.
 - insert:
     - id: dsh-rtk
-      name: '@dsh-external/dsh-rtk'
+      name: '@xiao-hans/dsh-rtk'
       config: {}

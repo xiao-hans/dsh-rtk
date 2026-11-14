@@ -1,8 +1,7 @@
 {
-  "name": "@dsh-external/dsh-rtk",
-  "version": "0.4.2",
+  "name": "@xiao-hans/dsh-rtk",
+  "version": "0.4.4",
   "description": "Dual-mode DSH adapter for RTK: transparently rewrites shell tool commands (ops_bash/pwsh/bash/...) through rtk rewrite on tools/pre-execute, with a dedicated rtk tool and awareness prompt. Degrades to a no-op without rtk.",
-  "private": true,
   "keywords": [
     "dsh",
     "rtk",
@@ -15,10 +14,15 @@
     "plugin",
     "pre-execute"
   ],
+  "homepage": "https://github.com/xiao-hans/dsh-rtk#readme",
+  "bugs": {
+    "url": "https://github.com/xiao-hans/dsh-rtk/issues"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/xiao-hans/dsh-rtk.git"
   },
+  "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/types/index.d.ts",
@@ -35,7 +39,9 @@
     "cordis.patch.yml",
     "README.md"
   ],
-  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

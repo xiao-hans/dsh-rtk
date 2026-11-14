@@ -77,11 +77,11 @@ rtk rewrite "git status"      ← 改写判断 100% 委托上游 registry
   "private": true,
   "dsh": {
     "profile": {
-      "bundles": ["@deepseek-ai/dsh-base", "@dsh-external/dsh-rtk"]
+      "bundles": ["@deepseek-ai/dsh-base", "@xiao-hans/dsh-rtk"]
     }
   },
   "dependencies": {
-    "@dsh-external/dsh-rtk": "github:xiao-hans/dsh-rtk#v0.4.2"
+    "@xiao-hans/dsh-rtk": "^0.4.4"
   }
 }
 ```
@@ -103,7 +103,7 @@ dsh --profile my
 ```yaml
 - insert:
     - id: dsh-rtk
-      name: '@dsh-external/dsh-rtk'
+      name: '@xiao-hans/dsh-rtk'
       config:
         mode: auto
         awareness: auto
