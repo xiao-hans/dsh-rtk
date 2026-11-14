@@ -1,8 +1,9 @@
-# dsh-rtk bundle layer:
-# Disable the stock pwsh tool and replace it with the RTK-aware pwsh tool.
-- id: tool-pwsh
-  disabled: true
-
+# dsh-rtk bundle layer: insert the plugin.
+#
+# The stock `tool-pwsh` stays enabled: when a preset provides a pwsh tool, the
+# plugin shadows it per-agent with the RTK-aware version (and transparently
+# rewrites its commands via tools/pre-execute); profiles without any pwsh tool
+# keep their tool surface untouched.
 - insert:
     - id: dsh-rtk
       name: '@dsh-external/dsh-rtk'

@@ -1,7 +1,7 @@
 {
   "name": "@dsh-external/dsh-rtk",
-  "version": "0.2.0",
-  "description": "DSH thin adapter for RTK: auto-rewrites pwsh commands to rtk, adds a dedicated rtk tool, and handles Windows/PowerShell compatibility.",
+  "version": "0.3.0",
+  "description": "Dual-mode DSH adapter for RTK: transparently rewrites shell tool commands (ops_bash/pwsh/bash/...) through rtk rewrite on tools/pre-execute, with a dedicated rtk tool and awareness prompt. Degrades to a no-op without rtk.",
   "private": true,
   "keywords": [
     "dsh",
@@ -9,9 +9,11 @@
     "deepseek-harness",
     "token-saving",
     "powershell",
+    "bash",
     "windows",
     "cordis",
-    "plugin"
+    "plugin",
+    "pre-execute"
   ],
   "repository": {
     "type": "git",
@@ -29,6 +31,7 @@
   },
   "files": [
     "lib",
+    "scripts",
     "cordis.patch.yml",
     "README.md"
   ],
@@ -39,6 +42,7 @@
     }
   },
   "scripts": {
-    "test": "node --test --experimental-test-isolation=none tests/rewrite.test.mjs tests/integration.test.mjs tests/schema.test.mjs"
+    "test": "node --test --experimental-test-isolation=none tests/rewrite.test.mjs tests/integration.test.mjs tests/schema.test.mjs",
+    "verify:live": "node scripts/live-verify.mjs"
   }
 }

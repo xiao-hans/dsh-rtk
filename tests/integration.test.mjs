@@ -1,17 +1,23 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply } from '../lib/index.js'
+import { clearRewriteCache } from '../lib/rewrite.js'
 
-function makeCtx() {
+function makeCtx({ hasStockPwsh = false } = {}) {
   const registered = []
   const prompts = []
   const shellCalls = []
+  const listeners = {}
+  const listenerOptions = {}
 
   const ctx = {
     tools: {
       register(definition) {
         registered.push(definition)
         return () => {}
+      },
+      get(name) {
+        return name === 'pwsh' && hasStockPwsh ? { name: 'pwsh' } : undefined
       }
     },
     systemPrompt: {
@@ -21,43 +27,60 @@ function makeCtx() {
     },
     shellEnv: {
       collect() {
-        return { DSH_SESSION_ID: 'test-session' }
+        return { DSH_SESSION_ID: 'test-session', RTK_REWRITE_HOST: 'leftover' }
       }
     },
     shell: {
       resolve: (request) => request,
-      async run(request) {
-        shellCalls.push(request)
-        if (request.command.startsWith("rtk rewrite 'git status'")) {
-          return {
-            exitCode: 0,
-            signal: null,
-            timedOut: false,
-            aborted: false,
-            timeoutMs: 0,
-            stdout: { text: 'rtk git status', truncated: false },
-            stderr: { text: '', truncated: false }
-          }
-        }
+      async execute(spec) {
+        shellCalls.push(spec)
         return {
-          exitCode: 0,
-          signal: null,
-          timedOut: false,
-          aborted: false,
-          timeoutMs: 0,
-          stdout: { text: 'filtered output', truncated: false },
-          stderr: { text: '', truncated: false }
+          async result() {
+            if (spec.command.startsWith("rtk rewrite 'git status'")) {
+              return {
+                exitCode: 3,
+                signal: null,
+                timedOut: false,
+                aborted: false,
+                timeoutMs: 0,
+                stdout: { text: 'rtk git status', truncated: false },
+                stderr: { text: '', truncated: false }
+              }
+            }
+            if (spec.command.startsWith("rtk rewrite 'git push -f'")) {
+              return {
+                exitCode: 2,
+                signal: null,
+                timedOut: false,
+                aborted: false,
+                timeoutMs: 0,
+                stdout: { text: '', truncated: false },
+                stderr: { text: 'force push denied', truncated: false }
+              }
+            }
+            return {
+              exitCode: 0,
+              signal: null,
+              timedOut: false,
+              aborted: false,
+              timeoutMs: 0,
+              stdout: { text: 'filtered output', truncated: false },
+              stderr: { text: '', truncated: false }
+            }
+          }
         }
       }
     },
-    get(key) {
-      if (key === 'subprocess') return undefined
+    get() {
       return undefined
     },
-    on() {}
+    on(event, cb, options) {
+      listenerOptions[event] = options
+      ;(listeners[event] ??= []).push(cb)
+    }
   }
 
-  return { ctx, registered, prompts, shellCalls }
+  return { ctx, registered, prompts, shellCalls, listeners, listenerOptions }
 }
 
 function fakeExec() {
@@ -67,40 +90,242 @@ function fakeExec() {
   }
 }
 
-test('plugin registers pwsh and rtk tools plus system prompt', () => {
-  const { ctx, registered, prompts } = makeCtx()
+test('apply registers the rtk tool, awareness section and pre-execute listener — and no global pwsh', () => {
+  const { ctx, registered, prompts, listeners, listenerOptions } = makeCtx()
   apply(ctx)
 
-  const names = registered.map((tool) => tool.name)
-  assert.ok(names.includes('pwsh'))
-  assert.ok(names.includes('rtk'))
-  assert.ok(prompts.some((p) => p.name === 'tool:rtk'))
+  assert.deepEqual(registered.map((tool) => tool.name), ['rtk'])
+  assert.ok(prompts.some((p) => p.name === 'tool:rtk' && p.order === 106))
+  assert.ok((listeners['tools/pre-execute']?.length ?? 0) >= 1)
+  assert.equal(
+    listenerOptions['tools/pre-execute']?.global,
+    true,
+    'profile-level bundles need global listeners to pass the agent dispatch filter'
+  )
 })
 
-test('pwsh tool auto-rewrites git status through rtk', async () => {
-  const { ctx, registered, shellCalls } = makeCtx()
+test('apply with mode off installs no rewrite listener', () => {
+  const { ctx, listeners } = makeCtx()
+  apply(ctx, { mode: 'off' })
+  assert.equal(listeners['tools/pre-execute'], undefined)
+})
+
+test('pre-execute transparently rewrites an ops_bash command in place', async () => {
+  clearRewriteCache()
+  const { ctx, shellCalls, listeners } = makeCtx()
+  apply(ctx)
+  const handler = listeners['tools/pre-execute'][0]
+
+  // Real DSH 0.2.1-rc.2 contract: exec.arguments is deep-frozen while the
+  // exec object itself is writable. A property write throws under ESM strict
+  // mode and is swallowed by the never-block catch, so the rewrite MUST swap
+  // the reference. Freezing here locks that regression in.
+  const frozenArgs = Object.freeze({ command: 'git status' })
+  const exec = { name: 'ops_bash', arguments: frozenArgs }
+  await handler(exec, async () => 'allow')
+
+  assert.equal(exec.arguments.command, 'rtk git status')
+  assert.notEqual(exec.arguments, frozenArgs, 'rewrite must swap the reference, not mutate frozen args')
+  const rewriteCall = shellCalls.find((c) => c.command.startsWith('rtk rewrite'))
+  assert.ok(rewriteCall, 'must probe rtk rewrite')
+  assert.equal(rewriteCall.dshEnv.RTK_REWRITE_HOST, undefined, 'RTK_REWRITE_HOST must be scrubbed from dshEnv')
+  assert.equal(rewriteCall.env.RTK_REWRITE_HOST, '', 'ambient RTK_REWRITE_HOST must be neutralized')
+})
+
+test('pre-execute skips a fully frozen exec instead of throwing', async () => {
+  clearRewriteCache()
+  const { ctx, shellCalls, listeners } = makeCtx()
+  apply(ctx)
+  const handler = listeners['tools/pre-execute'][0]
+
+  // Future contract drift: if the host ever freezes the whole exec, a
+  // reference swap would throw. The guard must skip cleanly, never block.
+  const exec = Object.freeze({
+    name: 'ops_bash',
+    arguments: Object.freeze({ command: 'git status' })
+  })
+  await handler(exec, async () => 'allow')
+
+  assert.equal(exec.arguments.command, 'git status', 'frozen exec must be left untouched')
+  assert.equal(shellCalls.length, 0, 'frozen exec must not spawn a rewrite probe')
+})
+
+test('pre-execute rewrites pwsh commands too (no bash env prefix by default)', async () => {
+  clearRewriteCache()
+  const { ctx, listeners } = makeCtx()
+  apply(ctx)
+  const handler = listeners['tools/pre-execute'][0]
+
+  const exec = { name: 'pwsh', arguments: { command: 'git status' } }
+  await handler(exec, async () => 'allow')
+  assert.equal(exec.arguments.command, 'rtk git status')
+  assert.ok(!exec.arguments.command.includes('RTK_DB_PATH'), 'dbRedirect defaults to off')
+})
+
+test('pre-execute leaves non-shell tools, escape hatches and rtk commands untouched', async () => {
+  clearRewriteCache()
+  const { ctx, shellCalls, listeners } = makeCtx()
+  apply(ctx)
+  const handler = listeners['tools/pre-execute'][0]
+  const next = async () => 'allow'
+
+  const grep = { name: 'ops_grep', arguments: { pattern: 'x' } }
+  await handler(grep, next)
+  assert.equal(grep.arguments.pattern, 'x')
+
+  const disabled = { name: 'ops_bash', arguments: { command: 'RTK_DISABLED=1 git diff' } }
+  await handler(disabled, next)
+  assert.equal(disabled.arguments.command, 'RTK_DISABLED=1 git diff')
+
+  const already = { name: 'ops_bash', arguments: { command: 'rtk git status' } }
+  await handler(already, next)
+  assert.equal(already.arguments.command, 'rtk git status')
+
+  const scripted = { name: 'ops_bash', arguments: { command: 'bash x', script_path: 'job.sh' } }
+  await handler(scripted, next)
+  assert.equal(scripted.arguments.command, 'bash x')
+
+  const own = { name: 'rtk', arguments: { command: 'git status' } }
+  await handler(own, next)
+  assert.equal(own.arguments.command, 'git status')
+
+  assert.equal(shellCalls.length, 0, 'no rewrite probe may run for passthrough cases')
+})
+
+test('pre-execute honors config.shellTools and config.excludeTools', async () => {
+  clearRewriteCache()
+  const { ctx, shellCalls, listeners } = makeCtx()
+  apply(ctx, { shellTools: ['my_shell'], excludeTools: ['ops_bash'] })
+  const handler = listeners['tools/pre-execute'][0]
+  const next = async () => 'allow'
+
+  const custom = { name: 'my_shell', arguments: { command: 'git status' } }
+  await handler(custom, next)
+  assert.equal(custom.arguments.command, 'rtk git status')
+
+  const excluded = { name: 'ops_bash', arguments: { command: 'git status' } }
+  await handler(excluded, next)
+  assert.equal(excluded.arguments.command, 'git status')
+  assert.equal(shellCalls.length, 1)
+})
+
+test('pre-execute blocks with the rtk message on exit 2', async () => {
+  clearRewriteCache()
+  const { ctx, listeners } = makeCtx()
+  apply(ctx)
+  const handler = listeners['tools/pre-execute'][0]
+
+  const exec = { name: 'ops_bash', arguments: { command: 'git push -f' } }
+  await assert.rejects(handler(exec, async () => 'allow'), /blocked by rtk pipeline rule: force push denied/)
+  assert.equal(exec.arguments.command, 'git push -f', 'the command must not be rewritten')
+})
+
+test('pre-execute never blocks on rewrite failures', async () => {
+  clearRewriteCache()
+  const { ctx, listeners } = makeCtx()
+  // Shell that always explodes → rewrite probe fails.
+  ctx.shell = {
+    resolve: (r) => r,
+    async execute() {
+      throw new Error('boom')
+    }
+  }
+  apply(ctx)
+  const handler = listeners['tools/pre-execute'][0]
+
+  const exec = { name: 'ops_bash', arguments: { command: 'git status' } }
+  await handler(exec, async () => 'allow')
+  assert.equal(exec.arguments.command, 'git status')
+})
+
+test('agent/created registers the RTK pwsh shadow only when a stock pwsh exists', () => {
+  const withPwsh = makeCtx({ hasStockPwsh: true })
+  let agentCreated = null
+  withPwsh.ctx.on = (event, cb) => {
+    if (event === 'agent/created') agentCreated = cb
+  }
+  apply(withPwsh.ctx)
+
+  const agentTools = []
+  agentCreated({
+    agent: {
+      ctx: {
+        tools: {
+          register(tool) {
+            agentTools.push(tool)
+            return () => {}
+          },
+          get: (name) => (name === 'pwsh' ? { name } : undefined)
+        }
+      }
+    }
+  })
+  assert.equal(agentTools.length, 1)
+  assert.equal(agentTools[0].name, 'pwsh')
+
+  const withoutPwsh = makeCtx()
+  let agentCreated2 = null
+  withoutPwsh.ctx.on = (event, cb) => {
+    if (event === 'agent/created') agentCreated2 = cb
+  }
+  apply(withoutPwsh.ctx)
+
+  const noTools = []
+  agentCreated2({
+    agent: {
+      ctx: {
+        tools: {
+          register(tool) {
+            noTools.push(tool)
+            return () => {}
+          },
+          get: () => undefined
+        }
+      }
+    }
+  })
+  assert.equal(noTools.length, 0, 'pwsh-less profiles must keep their tool surface untouched')
+})
+
+test('agent-scoped pwsh rewrites through the services captured at apply time', async () => {
+  clearRewriteCache()
+  const { ctx, shellCalls } = makeCtx({ hasStockPwsh: true })
+
+  let agentCreated = null
+  ctx.on = (event, cb) => {
+    if (event === 'tools/pre-execute') return
+    if (event === 'agent/created') agentCreated = cb
+  }
   apply(ctx)
 
-  const pwsh = registered.find((tool) => tool.name === 'pwsh')
-  const result = await pwsh.execute(
+  // Simulate an agent whose ctx exposes ONLY `tools` — no shell / shellEnv /
+  // get. The v0.2.0 bug was resolving services from agent.ctx at execute
+  // time, which threw "cannot get property without inject".
+  const agentTools = []
+  agentCreated({
+    agent: {
+      ctx: {
+        tools: {
+          register(tool) {
+            agentTools.push(tool)
+            return () => {}
+          },
+          get: (name) => (name === 'pwsh' ? { name } : undefined)
+        }
+      }
+    }
+  })
+
+  const result = await agentTools[0].execute(
     { command: 'git status', description: 'Show git status' },
     fakeExec()
   )
-
   assert.equal(result.kind, 'foreground')
   assert.equal(result.stdout.text, 'filtered output')
-
-  const rtkRewriteCall = shellCalls.find((c) => c.command.startsWith('rtk rewrite'))
-  assert.ok(rtkRewriteCall, 'should call rtk rewrite first')
-  assert.equal(rtkRewriteCall.command, "rtk rewrite 'git status'")
-
-  const finalCall = shellCalls.at(-1)
-  assert.match(finalCall.command, /^\$p='/)
-  assert.match(finalCall.command, /\$env:RTK_DB_PATH=\$p/)
-  assert.match(finalCall.command, /rtk git status$/)
+  assert.ok(shellCalls.some((c) => c.command.startsWith('rtk rewrite')), 'rewrite reached the captured shell')
 })
 
-test('rtk tool maps ls to rtk find with RTK_DB_PATH', async () => {
+test('rtk tool routes commands with the pwsh-style RTK_DB_PATH redirect', async () => {
   const { ctx, registered, shellCalls } = makeCtx()
   apply(ctx)
 
@@ -114,46 +339,59 @@ test('rtk tool maps ls to rtk find with RTK_DB_PATH', async () => {
   assert.equal(shellCalls.length, 1)
   assert.match(shellCalls[0].command, /^\$p='/)
   assert.match(shellCalls[0].command, /\$env:RTK_DB_PATH=\$p/)
-  assert.match(shellCalls[0].command, /rtk find \. -maxdepth 1$/)
+  assert.match(shellCalls[0].command, /rtk ls$/)
 })
 
-test('agent/created registers RTK pwsh on the agent scope using captured services', async () => {
-  const { ctx, registered, shellCalls } = makeCtx()
-
-  // Capture the agent/created listener that apply() installs.
-  let agentCreated = null
-  ctx.on = (event, cb) => {
-    if (event === 'agent/created') agentCreated = cb
-  }
+test('pre-execute prefers the subprocess seam and preserves exit 3', async () => {
+  clearRewriteCache()
+  const spawnCalls = []
+  const { ctx, shellCalls, listeners } = makeCtx()
+  ctx.get = (name) =>
+    name === 'subprocess'
+      ? {
+          spawn(spec) {
+            spawnCalls.push(spec)
+            return {
+              collected: {
+                stdout: { readFrom: () => ({ text: 'rtk git status\n', nextOffset: 15, lossy: false }) },
+                stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) }
+              },
+              done: Promise.resolve({ exitCode: 3, signal: null }),
+              terminate() {}
+            }
+          }
+        }
+      : undefined
   apply(ctx)
+  const handler = listeners['tools/pre-execute'][0]
 
-  assert.ok(typeof agentCreated === 'function', 'apply() must install an agent/created listener')
+  const exec = { name: 'ops_bash', arguments: Object.freeze({ command: 'git status' }) }
+  await handler(exec, async () => 'allow')
 
-  // Simulate an agent whose ctx exposes ONLY `tools` — no shell / shellEnv /
-  // get. The previous implementation resolved services from agent.ctx at
-  // execute time, which threw "cannot get property \"shellEnv\" without inject".
-  const agentTools = []
-  const agentCtx = {
-    tools: {
-      register(tool) {
-        agentTools.push(tool)
-        return () => {}
-      }
-    }
-  }
-  agentCreated({ agent: { ctx: agentCtx } })
+  assert.equal(spawnCalls.length, 1, 'subprocess seam must be the primary path')
+  assert.deepEqual(spawnCalls[0].argv, ['rtk', 'rewrite', 'git status'])
+  assert.equal(spawnCalls[0].env.RTK_REWRITE_HOST, undefined)
+  assert.equal(shellCalls.length, 0, 'shell seam must stay idle when subprocess works')
+  assert.equal(exec.arguments.command, 'rtk git status', 'exit 3 (ask) must count as a rewrite')
+})
 
-  assert.equal(agentTools.length, 1, 'agent-scope pwsh should be registered exactly once')
-  assert.equal(agentTools[0].name, 'pwsh')
+test('pre-execute falls back to the shell seam when the subprocess seam fails', async () => {
+  clearRewriteCache()
+  const { ctx, shellCalls, listeners } = makeCtx()
+  ctx.get = (name) =>
+    name === 'subprocess'
+      ? {
+          spawn() {
+            throw new Error('spawn unavailable')
+          }
+        }
+      : undefined
+  apply(ctx)
+  const handler = listeners['tools/pre-execute'][0]
 
-  // Executing the agent-scoped pwsh must still work via the services captured
-  // from the global apply ctx (not via agent.ctx resolution).
-  const result = await agentTools[0].execute(
-    { command: 'git status', description: 'Show git status' },
-    fakeExec()
-  )
-  assert.equal(result.kind, 'foreground')
-  assert.equal(result.stdout.text, 'filtered output')
-  // The rewrite must have reached the global shell service.
-  assert.ok(shellCalls.some((c) => c.command.startsWith('rtk rewrite')), 'agent-scoped pwsh should call rtk rewrite via captured shell')
+  const exec = { name: 'ops_bash', arguments: Object.freeze({ command: 'git status' }) }
+  await handler(exec, async () => 'allow')
+
+  assert.ok(shellCalls.some((c) => c.command.startsWith('rtk rewrite')), 'shell fallback must run')
+  assert.equal(exec.arguments.command, 'rtk git status')
 })

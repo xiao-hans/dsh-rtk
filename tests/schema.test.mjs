@@ -127,7 +127,7 @@ test('output.schema and parameters of every registered tool conform to the dsh r
   }
   apply(ctx)
 
-  assert.ok(schemas.length >= 2, 'expected pwsh and rtk tools to be registered')
+  assert.ok(schemas.length >= 1, 'expected the rtk tool to be registered at apply time (pwsh only registers per-agent when a stock pwsh exists)')
 
   for (const { name, output, parameters } of schemas) {
     const violations = []
