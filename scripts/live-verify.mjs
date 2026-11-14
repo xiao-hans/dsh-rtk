@@ -18,6 +18,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 import { installPreExecuteRewrite } from '../lib/hook.js'
+import { installPostExecuteLayer, recordRewrite } from '../lib/post-execute.js'
 import { normalizeConfig } from '../lib/config.js'
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
@@ -124,6 +125,12 @@ const subprocessSeam = {
       env,
       windowsHide: true
     })
+    const stdinSpec = spec.stdio?.stdin
+    if (stdinSpec && typeof stdinSpec === 'object' && typeof stdinSpec.data === 'string') {
+      child.stdin?.end(stdinSpec.data)
+    } else if (stdinSpec === 'ignore') {
+      child.stdin?.end()
+    }
     let stdout = ''
     let stderr = ''
     child.stdout?.setEncoding('utf8')
@@ -303,6 +310,45 @@ await check('own rtk tool is never rewritten', async () => {
   const exec = { name: 'rtk', arguments: Object.freeze({ command: 'git status' }) }
   const { probes } = await runHook(exec)
   assert.equal(probes, 0)
+})
+
+// --- post-execute: markers and `rtk pipe` compression on real output --------
+const postHandlers = []
+const postCtx = {
+  on(event, fn) {
+    if (event === 'tools/post-execute') postHandlers.push(fn)
+  },
+  off() {}
+}
+installPostExecuteLayer(
+  postCtx,
+  { subprocess: subprocessSeam, shellEnv: { collect: () => ({ DSH_HOME: process.env.DSH_HOME || '' }) } },
+  normalizeConfig({})
+)
+assert.equal(postHandlers.length, 1, 'expected exactly one tools/post-execute listener')
+const postExecute = postHandlers[0]
+
+await check('post-execute marks a rewritten result and compresses it with rtk pipe', async () => {
+  const body = Array.from({ length: 300 }, (_, i) => `M src/file${String(i).padStart(3, '0')}.txt`).join(String.fromCharCode(10))
+  const exec = {
+    name: 'ops_bash',
+    arguments: Object.freeze({ command: 'git status' }),
+    signal: new AbortController().signal
+  }
+  recordRewrite(exec, { from: 'git status', to: 'rtk git status' })
+  const base = { kind: 'accept', content: [{ type: 'text', text: body }] }
+  const decision = await postExecute(exec, { content: base.content, isError: false }, async () => base)
+  const text = decision.content[0].text
+  assert.ok(text.startsWith('[rtk] ran: rtk git status'), `marker missing: ${text.slice(0, 40)}`)
+  assert.ok(text.length < body.length / 2, `rtk pipe did not compress: ${text.length} vs ${body.length}`)
+})
+
+await check('post-execute keeps a short result untouched', async () => {
+  const exec = { name: 'ops_bash', arguments: Object.freeze({ command: 'git status' }), signal: new AbortController().signal }
+  recordRewrite(exec, { from: 'git status', to: 'rtk git status' })
+  const base = { kind: 'accept', content: [{ type: 'text', text: 'tiny' }] }
+  const decision = await postExecute(exec, { content: base.content, isError: false }, async () => base)
+  assert.equal(decision, base)
 })
 
 const failed = results.filter((r) => !r.ok)

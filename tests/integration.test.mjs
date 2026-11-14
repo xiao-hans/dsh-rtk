@@ -94,7 +94,7 @@ test('apply registers the rtk tool, awareness section and pre-execute listener â
   const { ctx, registered, prompts, listeners, listenerOptions } = makeCtx()
   apply(ctx)
 
-  assert.deepEqual(registered.map((tool) => tool.name), ['rtk'])
+  assert.deepEqual(registered.map((tool) => tool.name), ['rtk', 'rtk_stats'])
   assert.ok(prompts.some((p) => p.name === 'tool:rtk' && p.order === 106))
   assert.ok((listeners['tools/pre-execute']?.length ?? 0) >= 1)
   assert.equal(
@@ -394,4 +394,49 @@ test('pre-execute falls back to the shell seam when the subprocess seam fails', 
 
   assert.ok(shellCalls.some((c) => c.command.startsWith('rtk rewrite')), 'shell fallback must run')
   assert.equal(exec.arguments.command, 'rtk git status')
+})
+
+function subprocessReturning(text, exitCode = 0) {
+  return (name) =>
+    name === 'subprocess'
+      ? {
+          spawn() {
+            return {
+              collected: {
+                stdout: { readFrom: () => ({ text, nextOffset: text.length, lossy: false }) },
+                stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) }
+              },
+              done: Promise.resolve({ exitCode, signal: null }),
+              terminate() {}
+            }
+          }
+        }
+      : undefined
+}
+
+test('pre-execute rejects a rewrite that drops an argument', async () => {
+  clearRewriteCache()
+  const { ctx, listeners } = makeCtx()
+  // Real rtk shape for `python -m pytest -q` with the trailing `-q` dropped.
+  ctx.get = subprocessReturning('rtk pytest\n')
+  apply(ctx)
+  const handler = listeners['tools/pre-execute'][0]
+
+  const exec = { name: 'ops_bash', arguments: Object.freeze({ command: 'python -m pytest -q' }) }
+  await handler(exec, async () => 'allow')
+
+  assert.equal(exec.arguments.command, 'python -m pytest -q', 'a lossy proposal must fall back to the original')
+})
+
+test('semanticGuard: false restores verbatim upstream proposals', async () => {
+  clearRewriteCache()
+  const { ctx, listeners } = makeCtx()
+  ctx.get = subprocessReturning('rtk pytest\n')
+  apply(ctx, { semanticGuard: false })
+  const handler = listeners['tools/pre-execute'][0]
+
+  const exec = { name: 'ops_bash', arguments: Object.freeze({ command: 'python -m pytest -q' }) }
+  await handler(exec, async () => 'allow')
+
+  assert.equal(exec.arguments.command, 'rtk pytest')
 })

@@ -1,6 +1,6 @@
 {
   "name": "@dsh-external/dsh-rtk",
-  "version": "0.3.0",
+  "version": "0.4.2",
   "description": "Dual-mode DSH adapter for RTK: transparently rewrites shell tool commands (ops_bash/pwsh/bash/...) through rtk rewrite on tools/pre-execute, with a dedicated rtk tool and awareness prompt. Degrades to a no-op without rtk.",
   "private": true,
   "keywords": [
@@ -42,7 +42,7 @@
     }
   },
   "scripts": {
-    "test": "node --test --experimental-test-isolation=none tests/rewrite.test.mjs tests/integration.test.mjs tests/schema.test.mjs",
+    "test": "node --test --experimental-test-isolation=none tests/rewrite.test.mjs tests/integration.test.mjs tests/verify.test.mjs tests/post-execute.test.mjs tests/awareness.test.mjs tests/stats.test.mjs tests/schema.test.mjs",
     "verify:live": "node scripts/live-verify.mjs"
   }
 }
