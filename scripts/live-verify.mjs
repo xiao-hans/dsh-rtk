@@ -15,11 +15,14 @@
  */
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
+import { readdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { installPreExecuteRewrite } from '../lib/hook.js'
 import { installPostExecuteLayer, recordRewrite } from '../lib/post-execute.js'
 import { normalizeConfig } from '../lib/config.js'
+import { RTK_DB_UNAVAILABLE_MESSAGE, rtkDbPath, withRtkDbEnv } from '../lib/rewrite.js'
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
 
@@ -350,6 +353,85 @@ await check('post-execute keeps a short result untouched', async () => {
   const decision = await postExecute(exec, { content: base.content, isError: false }, async () => base)
   assert.equal(decision, base)
 })
+
+// --- RTK_DB_PATH redirect: full permission and restricted-sandbox behavior ---
+const isPowerShell = SHELL.label === 'pwsh' || SHELL.label === 'powershell'
+const restrictedDir = 'Q:\\dsh-rtk-nope'
+
+function withRestrictedEnv(fn) {
+  const keys = ['DSH_HOME', 'TEMP', 'TMP']
+  const saved = {}
+  for (const key of keys) saved[key] = process.env[key]
+  try {
+    for (const key of keys) process.env[key] = restrictedDir
+    return fn()
+  } finally {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+  }
+}
+
+if (isPowerShell) {
+  await check('full permission: strict RTK_DB_PATH prelude exits 0 without SQLite error 14', async () => {
+    const previous = process.env.DSH_HOME
+    let wrapped
+    try {
+      delete process.env.DSH_HOME
+      wrapped = withRtkDbEnv('rtk gain --format text', { strict: true })
+    } finally {
+      if (previous === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previous
+    }
+    const result = await shellSeam.execute({ command: wrapped, workdir: repoRoot }).result()
+    const combined = `${result.stdout.text}${result.stderr.text}`
+    assert.equal(result.exitCode, 0, `exit ${result.exitCode}: ${combined.slice(0, 400)}`)
+    assert.ok(!/Error code 14/.test(combined), `raw sqlite error leaked: ${combined.slice(0, 400)}`)
+    assert.ok(result.stdout.text.length > 0, 'expected rtk gain output')
+  })
+
+  await check('sandbox: strict prelude exits 1 with a clear message and clean stderr', async () => {
+    await withRestrictedEnv(async () => {
+      const command = withRtkDbEnv('rtk gain --format text', { strict: true })
+      const result = await shellSeam.execute({
+        command,
+        workdir: repoRoot,
+        env: { DSH_HOME: restrictedDir, TEMP: restrictedDir, TMP: restrictedDir, RTK_DB_PATH: '' }
+      }).result()
+      const combined = `${result.stdout.text}${result.stderr.text}`
+      assert.equal(result.exitCode, 1, `exit ${result.exitCode}: ${combined.slice(0, 400)}`)
+      assert.equal(result.stderr.text.trim(), '', `stderr must stay clean: ${result.stderr.text.slice(0, 300)}`)
+      assert.equal(result.stdout.text.trim(), RTK_DB_UNAVAILABLE_MESSAGE)
+      assert.ok(!/Error code 14|InvalidOperation/.test(combined), `raw shell error leaked: ${combined.slice(0, 400)}`)
+    })
+  })
+
+  await check('sandbox: non-strict prelude still runs the command and leaves no probe files', async () => {
+    const realStorages = dirname(rtkDbPath())
+    await withRestrictedEnv(async () => {
+      const command = withRtkDbEnv('rtk git status')
+      const result = await shellSeam.execute({
+        command,
+        workdir: repoRoot,
+        env: { DSH_HOME: restrictedDir, TEMP: restrictedDir, TMP: restrictedDir, RTK_DB_PATH: '' }
+      }).result()
+      assert.equal(result.exitCode, 0, `command must still run: ${result.stderr.text.slice(0, 300)}`)
+      assert.ok(result.stdout.text.length > 0, 'expected rtk git status output')
+      const leaked = []
+      for (const dir of [repoRoot, realStorages]) {
+        try {
+          for (const name of readdirSync(dir)) {
+            if (name.startsWith('.dsh-rtk-probe-')) leaked.push(join(dir, name))
+          }
+        } catch {}
+      }
+      assert.deepEqual(leaked, [], 'probe files must be removed')
+    })
+  })
+} else {
+  console.log(`skip  RTK_DB_PATH sandbox checks (shell=${SHELL.label}, PowerShell required)`)
+}
 
 const failed = results.filter((r) => !r.ok)
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}`)

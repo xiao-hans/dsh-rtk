@@ -1,14 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply } from '../lib/index.js'
-import { clearRewriteCache } from '../lib/rewrite.js'
+import { RTK_DB_UNAVAILABLE_MESSAGE, clearRewriteCache } from '../lib/rewrite.js'
 
-function makeCtx({ hasStockPwsh = false } = {}) {
+function makeCtx({ hasStockPwsh = false, sandboxPolicy } = {}) {
   const registered = []
   const prompts = []
   const shellCalls = []
   const listeners = {}
   const listenerOptions = {}
+  const effects = []
 
   const ctx = {
     tools: {
@@ -71,8 +72,12 @@ function makeCtx({ hasStockPwsh = false } = {}) {
         }
       }
     },
-    get() {
-      return undefined
+    get(name) {
+      return name === 'sandboxPolicy' ? sandboxPolicy : undefined
+    },
+    effect(fn) {
+      effects.push(fn)
+      return () => {}
     },
     on(event, cb, options) {
       listenerOptions[event] = options
@@ -80,7 +85,7 @@ function makeCtx({ hasStockPwsh = false } = {}) {
     }
   }
 
-  return { ctx, registered, prompts, shellCalls, listeners, listenerOptions }
+  return { ctx, registered, prompts, shellCalls, listeners, listenerOptions, effects }
 }
 
 function fakeExec() {
@@ -337,8 +342,9 @@ test('rtk tool routes commands with the pwsh-style RTK_DB_PATH redirect', async 
 
   assert.equal(result.kind, 'foreground')
   assert.equal(shellCalls.length, 1)
-  assert.match(shellCalls[0].command, /^\$p='/)
-  assert.match(shellCalls[0].command, /\$env:RTK_DB_PATH=\$p/)
+  assert.match(shellCalls[0].command, /^\$__dshrtk_prev_eap = \$ErrorActionPreference/)
+  assert.match(shellCalls[0].command, /\$env:RTK_DB_PATH = \$__dshrtk_db/)
+  assert.doesNotMatch(shellCalls[0].command, /\[IO\.|OpenOrCreate/)
   assert.match(shellCalls[0].command, /rtk ls$/)
 })
 
@@ -439,4 +445,177 @@ test('semanticGuard: false restores verbatim upstream proposals', async () => {
   await handler(exec, async () => 'allow')
 
   assert.equal(exec.arguments.command, 'rtk pytest')
+})
+
+test('dedicated tools resolve sandboxPolicy per execute and forward it', async () => {
+  const calls = []
+  const sandboxPolicy = {
+    resolve(input) {
+      calls.push(input)
+      return { mode: 'danger-full-access' }
+    }
+  }
+  const { ctx, registered, shellCalls } = makeCtx({ sandboxPolicy })
+  apply(ctx)
+  const exec = fakeExec()
+
+  await registered.find((tool) => tool.name === 'rtk').execute({ command: 'ls', description: 'List files' }, exec)
+  await registered.find((tool) => tool.name === 'rtk_stats').execute({ action: 'gain' }, exec)
+
+  const requests = shellCalls.filter((call) => !call.command.startsWith('rtk rewrite'))
+  assert.equal(requests.length, 2)
+  for (const request of requests) {
+    assert.deepEqual(request.sandboxPolicy, { mode: 'danger-full-access' })
+  }
+  assert.deepEqual(calls, [{ session: exec.agent.session }, { session: exec.agent.session }])
+})
+
+test('dedicated tools omit sandboxPolicy when the host has no service', async () => {
+  const { ctx, registered, shellCalls } = makeCtx()
+  apply(ctx)
+  const exec = fakeExec()
+
+  await registered.find((tool) => tool.name === 'rtk').execute({ command: 'ls', description: 'List files' }, exec)
+  await registered.find((tool) => tool.name === 'rtk_stats').execute({ action: 'gain' }, exec)
+
+  for (const request of shellCalls) {
+    assert.equal('sandboxPolicy' in request, false, 'an absent service must not add the field')
+  }
+})
+
+test('rtk_stats uses the strict RTK_DB_PATH prelude', async () => {
+  const { ctx, registered, shellCalls } = makeCtx()
+  apply(ctx)
+  await registered.find((tool) => tool.name === 'rtk_stats').execute({ action: 'gain' }, fakeExec())
+
+  assert.ok(shellCalls[0].command.includes(RTK_DB_UNAVAILABLE_MESSAGE))
+  assert.match(shellCalls[0].command, /; exit 1 \}; rtk gain --format text$/)
+})
+
+test('shadowed pwsh forwards sandboxPolicy to the rewrite probe and execution', async () => {
+  const calls = []
+  const sandboxPolicy = {
+    resolve(input) {
+      calls.push(input)
+      return { mode: 'danger-full-access' }
+    }
+  }
+  const { ctx, shellCalls } = makeCtx({ hasStockPwsh: true, sandboxPolicy })
+  let agentCreated = null
+  ctx.on = (event, cb) => {
+    if (event === 'agent/created') agentCreated = cb
+  }
+  apply(ctx)
+
+  const agentTools = []
+  agentCreated({
+    agent: {
+      ctx: {
+        tools: {
+          register(tool) {
+            agentTools.push(tool)
+            return () => {}
+          },
+          get: (name) => (name === 'pwsh' ? { name } : undefined)
+        }
+      }
+    }
+  })
+
+  const exec = fakeExec()
+  await agentTools[0].execute({ command: 'git status', description: 'Show git status' }, exec)
+
+  const rewrite = shellCalls.find((call) => call.command.startsWith('rtk rewrite'))
+  const execution = shellCalls.find((call) => !call.command.startsWith('rtk rewrite'))
+  assert.deepEqual(rewrite.sandboxPolicy, { mode: 'danger-full-access' })
+  assert.deepEqual(execution.sandboxPolicy, { mode: 'danger-full-access' })
+  assert.deepEqual(calls, [{ session: exec.agent.session }], 'one resolve per execute call')
+})
+
+test('pre-execute forwards sandboxPolicy when the shell fallback runs the probe', async () => {
+  clearRewriteCache()
+  const calls = []
+  const sandboxPolicy = {
+    resolve(input) {
+      calls.push(input)
+      return { mode: 'danger-full-access' }
+    }
+  }
+  const { ctx, shellCalls, listeners } = makeCtx()
+  ctx.get = (name) => {
+    if (name === 'sandboxPolicy') return sandboxPolicy
+    if (name === 'subprocess') {
+      return {
+        spawn() {
+          throw new Error('spawn unavailable')
+        }
+      }
+    }
+    return undefined
+  }
+  apply(ctx)
+  const handler = listeners['tools/pre-execute'][0]
+
+  const exec = { ...fakeExec(), name: 'ops_bash', arguments: Object.freeze({ command: 'git status' }) }
+  await handler(exec, async () => 'allow')
+
+  const probe = shellCalls.find((call) => call.command.startsWith('rtk rewrite'))
+  assert.ok(probe, 'shell fallback must run the probe')
+  assert.deepEqual(probe.sandboxPolicy, { mode: 'danger-full-access' })
+  assert.deepEqual(calls, [{ session: exec.agent.session }])
+  assert.equal(exec.arguments.command, 'rtk git status')
+})
+
+test('dbRedirect picks the PowerShell prelude for pwsh and the bash prefix for ops_bash', async () => {
+  clearRewriteCache()
+  const { ctx, listeners } = makeCtx()
+  apply(ctx, { dbRedirect: true })
+  const handler = listeners['tools/pre-execute'][0]
+
+  const pwshExec = { name: 'pwsh', arguments: { command: 'git status' } }
+  await handler(pwshExec, async () => 'allow')
+  assert.match(pwshExec.arguments.command, /^\$__dshrtk_prev_eap = \$ErrorActionPreference/)
+  assert.ok(!pwshExec.arguments.command.includes("RTK_DB_PATH='"), 'pwsh must not get the POSIX prefix')
+  assert.match(pwshExec.arguments.command, /; rtk git status$/)
+
+  clearRewriteCache()
+  const bashExec = { name: 'ops_bash', arguments: { command: 'git status' } }
+  await handler(bashExec, async () => 'allow')
+  assert.match(bashExec.arguments.command, /^RTK_DB_PATH='[^']+' rtk git status$/)
+})
+
+test('ctx.effect cleanup clears the rewrite cache when the fiber is disposed', async () => {
+  clearRewriteCache()
+  let spawnCalls = 0
+  const { ctx, listeners, effects } = makeCtx()
+  ctx.get = (name) =>
+    name === 'subprocess'
+      ? {
+          spawn() {
+            spawnCalls += 1
+            return {
+              collected: {
+                stdout: { readFrom: () => ({ text: 'rtk git status', nextOffset: 14, lossy: false }) },
+                stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) }
+              },
+              done: Promise.resolve({ exitCode: 3, signal: null }),
+              terminate() {}
+            }
+          }
+        }
+      : undefined
+  apply(ctx)
+  assert.equal(effects.length, 1, 'apply must register exactly one effect')
+  const handler = listeners['tools/pre-execute'][0]
+  const run = () =>
+    handler({ name: 'ops_bash', arguments: Object.freeze({ command: 'git status' }) }, async () => 'allow')
+
+  await run()
+  await run()
+  assert.equal(spawnCalls, 1, 'the second identical rewrite comes from the cache')
+
+  const dispose = effects[0]()
+  dispose()
+  await run()
+  assert.equal(spawnCalls, 2, 'dispose must clear the module-level rewrite cache')
 })

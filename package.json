@@ -1,6 +1,6 @@
 {
   "name": "@xiao-hans/dsh-rtk",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Dual-mode DSH adapter for RTK: transparently rewrites shell tool commands (ops_bash/pwsh/bash/...) through rtk rewrite on tools/pre-execute, with a dedicated rtk tool and awareness prompt. Degrades to a no-op without rtk.",
   "keywords": [
     "dsh",

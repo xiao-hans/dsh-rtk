@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  RTK_DB_UNAVAILABLE_MESSAGE,
+  resolveSandboxPolicy,
   runRtkRewrite,
   resolveRtkCommand,
   withRtkDbEnv,
@@ -167,15 +169,113 @@ test('resolveRtkCommand keeps the original on exit 2 without a message', async (
   assert.equal(await resolveRtkCommand(rt, 'git push -f'), 'git push -f')
 })
 
-test('withRtkDbEnv probes primary path and falls back to TEMP', () => {
-  const command = 'rtk git status'
+test('withRtkDbEnv probes writable candidates with CLM-safe cmdlets only', () => {
+  const command = 'rtk gain --format text'
   const wrapped = withRtkDbEnv(command)
-  assert.match(wrapped, /^\$p='/)
-  assert.match(wrapped, /storages\\rtk-history\.db'/)
-  assert.match(wrapped, /OpenOrCreate/)
-  assert.match(wrapped, /catch \{ \$p='[^']*rtk-history\.db' \}/)
-  assert.match(wrapped, /\$env:RTK_DB_PATH=\$p/)
+  assert.doesNotMatch(wrapped, /\[IO\./)
+  assert.doesNotMatch(wrapped, /\[System\./)
+  assert.doesNotMatch(wrapped, /OpenOrCreate/)
+  assert.match(wrapped, /\$env:RTK_DB_PATH/)
+  assert.match(wrapped, /rtk-history\.db/)
+  assert.match(wrapped, /\$env:TEMP/)
+  assert.match(wrapped, /\$env:TMP/)
+  assert.doesNotMatch(wrapped, /workspace.*\.dsh-rtk/i)
+  assert.match(wrapped, /\$ErrorActionPreference = 'SilentlyContinue'/)
+  assert.match(wrapped, /\$__dshrtk_prev_eap = \$ErrorActionPreference/)
+  // A denied candidate must never leak an error record to stderr: every risky
+  // call is silenced and its effect re-checked with Test-Path instead.
+  assert.ok(!wrapped.includes('-ErrorAction Stop'))
+  assert.match(wrapped, /New-Item -ItemType Directory -Force -Path \$__dshrtk_dir 2>\$null/)
+  assert.match(wrapped, /Set-Content -LiteralPath \$__dshrtk_probe -Value '' 2>\$null/)
+  assert.match(wrapped, /if \(-not \(Test-Path -LiteralPath \$__dshrtk_probe\)\) \{ continue \}/)
+  // The probe writes then deletes a sibling file; it never opens the DB.
+  assert.match(wrapped, /\.dsh-rtk-probe-/)
+  assert.match(wrapped, /Remove-Item -LiteralPath \$__dshrtk_probe -Force 2>\$null/)
+  // Candidate array stays a single legal element list.
+  assert.match(wrapped, /@\(.*\) \| Where-Object \{ \$_ \} \| Select-Object -Unique/)
+  assert.doesNotMatch(wrapped, /@\(;/)
   assert.ok(wrapped.endsWith(`; ${command}`))
+})
+
+test('withRtkDbEnv strict prints the unavailability message and exits 1', () => {
+  const wrapped = withRtkDbEnv('rtk gain --format text', { strict: true })
+  assert.ok(wrapped.includes(RTK_DB_UNAVAILABLE_MESSAGE))
+  assert.match(wrapped, /if \(-not \$__dshrtk_ok\) \{ Write-Output '/)
+  assert.match(wrapped, /; exit 1 \}; rtk gain --format text$/)
+})
+
+test('withRtkDbEnv escapes single quotes in the DSH_HOME path', () => {
+  const previous = process.env.DSH_HOME
+  try {
+    process.env.DSH_HOME = "C:/it's/here"
+    const wrapped = withRtkDbEnv('rtk ls')
+    assert.ok(wrapped.includes("it''s"), 'single quotes must be doubled for PowerShell')
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+  }
+})
+
+test('resolveSandboxPolicy returns undefined without a usable service', () => {
+  assert.equal(resolveSandboxPolicy(undefined, {}), undefined)
+  assert.equal(resolveSandboxPolicy(() => undefined, {}), undefined)
+  assert.equal(resolveSandboxPolicy({}, {}), undefined)
+  assert.equal(resolveSandboxPolicy({ resolve: 'not-a-function' }, {}), undefined)
+})
+
+test('resolveSandboxPolicy swallows getter and resolve failures', () => {
+  assert.equal(
+    resolveSandboxPolicy(() => {
+      throw new Error('service missing')
+    }, {}),
+    undefined
+  )
+  assert.equal(
+    resolveSandboxPolicy(
+      {
+        resolve() {
+          throw new Error('resolve exploded')
+        }
+      },
+      {}
+    ),
+    undefined
+  )
+})
+
+test('resolveSandboxPolicy passes the agent session through', () => {
+  const session = { id: 'session-1' }
+  const calls = []
+  const service = {
+    resolve(input) {
+      calls.push(input)
+      return { mode: 'danger-full-access' }
+    }
+  }
+  assert.deepEqual(resolveSandboxPolicy(() => service, { agent: { session } }), {
+    mode: 'danger-full-access'
+  })
+  assert.deepEqual(calls, [{ session }])
+})
+
+test('resolveSandboxPolicy calls resolve({}) when there is no agent', () => {
+  const calls = []
+  const service = {
+    resolve(input) {
+      calls.push(input)
+      return { mode: 'workspace-write' }
+    }
+  }
+  assert.deepEqual(resolveSandboxPolicy(service, {}), { mode: 'workspace-write' })
+  assert.deepEqual(calls, [{}])
+})
+
+test('runRtkRewrite forwards sandboxPolicy on the shell fallback only', async () => {
+  clearRewriteCache()
+  const { rt, executeCalls } = shellRt({ stdout: 'rtk git status', exitCode: 3 })
+  const policy = { mode: 'danger-full-access' }
+  await runRtkRewrite(rt, 'git status', { sandboxPolicy: policy })
+  assert.deepEqual(executeCalls[0].sandboxPolicy, policy)
 })
 
 test('withRtkDbEnvBash uses bash env-prefix syntax for single rtk commands', () => {

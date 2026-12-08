@@ -24,7 +24,7 @@
 | --- | --- | --- |
 | `lib/index.js` | apply 入口：配置归一化、注册 pre-execute 改写层 / `rtk` / `rtk_stats`、awareness section（lib/awareness.js）、agent/created 时按 agent 注册 pwsh 遮蔽 | 不直接实现改写逻辑 |
 | `lib/hook.js` | `tools/pre-execute` 透明改写层：动态判定目标 shell 工具（已知名单 + 配置扩展 − 排除名单 − 自注册工具）、替换 `exec.arguments` 引用（深冻结参数不可原地写）、exit 2+消息抛错阻止 | 不注册工具 |
-| `lib/rewrite.js` | rtk rewrite 子进程调用（subprocess seam 优先、shell seam 兜底；exitCode/超时/结果缓存）、RTK_DB_PATH 前缀（pwsh 版 `withRtkDbEnv`、bash 版 `withRtkDbEnvBash`）、dshHome | 不感知 DSH 事件 |
+| `lib/rewrite.js` | rtk rewrite 子进程调用（subprocess seam 优先、shell seam 兜底；exitCode/超时/结果缓存）、`resolveSandboxPolicy`（惰性服务/getter，永不抛错）、RTK_DB_PATH 前缀（pwsh 版 `withRtkDbEnv` 用 CLM 安全纯 cmdlet 探测 RTK_DB_PATH→DSH_HOME→TEMP→TMP，bash 版 `withRtkDbEnvBash` 保持单条 env 前缀）、dshHome | 不感知 DSH 事件 |
 | `lib/verify.js` | 语义校验：`rtk rewrite` 提案去掉插入的 `rtk` 后必须等于原命令（或上游已知无损映射），并校验控制操作符与长度 | 纯函数，不做命令等价映射 |
 | `lib/post-execute.js` | 结果侧：`[rtk] ran:` / `[rtk] fell back:` 注解，以及 `rtk pipe` 二次压缩（只走 subprocess seam；任何异常返回原 decision） | 只改 decision.content；不下沉到工具实现，不碰 `value` 替换 |
 | `lib/pwsh-tool.js` | RTK-aware pwsh 工具（仅 stock pwsh 存在的 profile 注册） | 复用 rewrite.js |

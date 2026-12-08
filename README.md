@@ -121,7 +121,7 @@ dsh --profile my
 | `guidanceFile` | `string` | `''` | 指定使用某个 `RTK.md`，优先于自动探测 |
 | `awarenessMaxChars` | `number` | `4000` | 注入提示段的最大字符数，超长截断 |
 | `semanticGuard` | `boolean` | `true` | 校验 `rtk rewrite` 提案是否仍在跑原命令；发现丢参数/新增控制操作符就退回原命令。仅在复现上游行为时关闭 |
-| `dbRedirect` | `boolean` | `false` | 改写后的命令是否加 `RTK_DB_PATH` 前缀（POSIX shell 风格；`rtk`/`rtk_stats` 工具始终用 PowerShell 风格） |
+| `dbRedirect` | `boolean` | `false` | 是否给透明改写层处理的命令加 `RTK_DB_PATH` 重定向。目标工具是 `pwsh` 时用 PowerShell prelude，其余 bash 类工具用 POSIX 前缀。`rtk`/`rtk_stats`/遮蔽 `pwsh` 始终重定向，不受此开关影响 |
 | `annotateRewrites` | `boolean` | `true` | 在足够大的结果前加 `[rtk] ran:` / `[rtk] fell back:` 一行 |
 | `annotateMinBytes` | `number` | `500` | 注解阈值，按**压缩前**长度判断 |
 | `compress` | `boolean` | `true` | 是否用 `rtk pipe` 对结果做二次压缩；关闭后只保留注解 |
@@ -168,13 +168,14 @@ dsh --profile my
 | 命令没有被改写 | `rtk rewrite "<命令>"` 看是否返回改写、退出码是几；`exit 1` 表示上游本就不改写 |
 | `rtk` 找不到 | 确认在 `PATH`：`rtk --version`；缺席时插件按设计静默放行 |
 | 统计为空 | `rtk gain` 直接跑一次；需要隔离数据库时设 `RTK_DB_PATH` 或开 `dbRedirect` |
+| 沙箱内统计不可用 / 曾见 SQLite `Error code 14` | 渲染 `RTK_DB_PATH` 前，插件会在真实子进程里按 `RTK_DB_PATH` → `DSH_HOME/storages` → 子进程 `TEMP` → 子进程 `TMP` 探测可写目录（ConstrainedLanguage 下只用 cmdlet，不打开目标 DB）。`workspace-write` 沙箱通常命中会话私有 `TEMP`，统计可能是会话范围；全部不可写时 `rtk_stats` 返回清晰提示并退出 1，普通 `rtk`/`pwsh` 命令照常运行 |
 | 临时要看全量输出 | `RTK_DISABLED=1 <命令>` |
 | 永久排除某类命令 | `~/.config/rtk/config.toml` 的 `exclude_commands`（支持前缀与 `^regex`） |
 
 ## 开发与测试
 
 ```bash
-npm test              # 46 个单元/集成/schema 测试，零依赖
+npm test              # 84 个单元/集成/schema 测试，零依赖
 npm run verify:live   # 真实 rtk 的端到端验证（需 rtk 在 PATH）
 ```
 
