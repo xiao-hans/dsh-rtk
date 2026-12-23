@@ -15,14 +15,14 @@
  */
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { readdirSync } from 'node:fs'
+import { readdirSync, statSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { installPreExecuteRewrite } from '../lib/hook.js'
 import { installPostExecuteLayer, recordRewrite } from '../lib/post-execute.js'
 import { normalizeConfig } from '../lib/config.js'
-import { RTK_DB_UNAVAILABLE_MESSAGE, rtkDbPath, withRtkDbEnv } from '../lib/rewrite.js'
+import { RTK_DB_UNAVAILABLE_MESSAGE, RTK_DB_DISABLED_WARNING, rtkDbPath, withRtkDbEnv, workspaceRtkDbPath } from '../lib/rewrite.js'
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
 
@@ -393,36 +393,66 @@ if (isPowerShell) {
 
   await check('sandbox: strict prelude exits 1 with a clear message and clean stderr', async () => {
     await withRestrictedEnv(async () => {
-      const command = withRtkDbEnv('rtk gain --format text', { strict: true })
+      const command = withRtkDbEnv('rtk gain --format text', {
+        strict: true,
+        sandboxMode: 'workspace-write',
+        cmdCrossCheck: true
+      })
       const result = await shellSeam.execute({
         command,
         workdir: repoRoot,
-        env: { DSH_HOME: restrictedDir, TEMP: restrictedDir, TMP: restrictedDir, RTK_DB_PATH: '' }
+        env: { DSH_HOME: restrictedDir, TEMP: restrictedDir, TMP: restrictedDir, RTK_DB_PATH: '' },
+        dshEnv: {
+          DSH_HOME: 'Q:\\dsh-rtk-nope',
+          TEMP: 'Q:\\dsh-rtk-nope',
+          TMP: 'Q:\\dsh-rtk-nope',
+          RTK_DB_PATH: ''
+        }
       }).result()
       const combined = `${result.stdout.text}${result.stderr.text}`
       assert.equal(result.exitCode, 1, `exit ${result.exitCode}: ${combined.slice(0, 400)}`)
       assert.equal(result.stderr.text.trim(), '', `stderr must stay clean: ${result.stderr.text.slice(0, 300)}`)
-      assert.equal(result.stdout.text.trim(), RTK_DB_UNAVAILABLE_MESSAGE)
+      assert.ok(result.stdout.text.includes(RTK_DB_UNAVAILABLE_MESSAGE))
+      assert.ok(result.stdout.text.includes('checked:'), 'diagnostics must list checked candidates')
+      assert.ok(result.stdout.text.includes('sandbox mode:'), 'diagnostics must show sandbox mode')
       assert.ok(!/Error code 14|InvalidOperation/.test(combined), `raw shell error leaked: ${combined.slice(0, 400)}`)
+      assert.ok(!result.stdout.text.includes(RTK_DB_DISABLED_WARNING))
     })
   })
 
   await check('sandbox: non-strict prelude still runs the command and leaves no probe files', async () => {
     const realStorages = dirname(rtkDbPath())
+    const workspaceDir = dirname(workspaceRtkDbPath(repoRoot))
+    const startedAt = Date.now()
     await withRestrictedEnv(async () => {
-      const command = withRtkDbEnv('rtk git status')
+      const command = withRtkDbEnv('rtk git status', {
+        disabledWarning: true,
+        sandboxMode: 'workspace-write',
+        cmdCrossCheck: true
+      })
       const result = await shellSeam.execute({
         command,
         workdir: repoRoot,
-        env: { DSH_HOME: restrictedDir, TEMP: restrictedDir, TMP: restrictedDir, RTK_DB_PATH: '' }
+        env: { DSH_HOME: restrictedDir, TEMP: restrictedDir, TMP: restrictedDir, RTK_DB_PATH: '' },
+        dshEnv: {
+          DSH_HOME: 'Q:\\dsh-rtk-nope',
+          TEMP: 'Q:\\dsh-rtk-nope',
+          TMP: 'Q:\\dsh-rtk-nope',
+          RTK_DB_PATH: ''
+        }
       }).result()
       assert.equal(result.exitCode, 0, `command must still run: ${result.stderr.text.slice(0, 300)}`)
       assert.ok(result.stdout.text.length > 0, 'expected rtk git status output')
+      assert.ok(!/Error code 14/.test(`${result.stdout.text}${result.stderr.text}`))
+      assert.ok(result.stdout.text.includes(RTK_DB_DISABLED_WARNING), 'all candidates failed so tracking must be disabled')
       const leaked = []
-      for (const dir of [repoRoot, realStorages]) {
+      for (const dir of [repoRoot, realStorages, workspaceDir]) {
         try {
           for (const name of readdirSync(dir)) {
-            if (name.startsWith('.dsh-rtk-probe-')) leaked.push(join(dir, name))
+            const isProbe = name.startsWith('.dsh-rtk-probe-') || name === '$__dshrtk_db' || name === '$__dshrtk_probe'
+            if (isProbe && statSync(join(dir, name)).mtimeMs >= startedAt - 1000) {
+              leaked.push(join(dir, name))
+            }
           }
         } catch {}
       }
@@ -431,6 +461,19 @@ if (isPowerShell) {
   })
 } else {
   console.log(`skip  RTK_DB_PATH sandbox checks (shell=${SHELL.label}, PowerShell required)`)
+}
+
+for (const dir of [repoRoot, dirname(rtkDbPath()), dirname(workspaceRtkDbPath(repoRoot))]) {
+  try {
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith('.dsh-rtk-probe-')) {
+        try { unlinkSync(join(dir, name)) } catch {}
+      }
+    }
+  } catch {}
+}
+for (const name of ['$__dshrtk_db', '$__dshrtk_probe']) {
+  try { unlinkSync(join(repoRoot, name)) } catch {}
 }
 
 const failed = results.filter((r) => !r.ok)
