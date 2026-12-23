@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply } from '../lib/index.js'
-import { RTK_DB_UNAVAILABLE_MESSAGE, clearRewriteCache } from '../lib/rewrite.js'
+import { RTK_DB_UNAVAILABLE_MESSAGE, RTK_DB_DISABLED_WARNING, clearRewriteCache } from '../lib/rewrite.js'
 
 function makeCtx({ hasStockPwsh = false, sandboxPolicy } = {}) {
   const registered = []
@@ -345,7 +345,8 @@ test('rtk tool routes commands with the pwsh-style RTK_DB_PATH redirect', async 
   assert.match(shellCalls[0].command, /^\$__dshrtk_prev_eap = \$ErrorActionPreference/)
   assert.match(shellCalls[0].command, /\$env:RTK_DB_PATH = \$__dshrtk_db/)
   assert.doesNotMatch(shellCalls[0].command, /\[IO\.|OpenOrCreate/)
-  assert.match(shellCalls[0].command, /rtk ls$/)
+  assert.ok(shellCalls[0].command.includes(RTK_DB_DISABLED_WARNING))
+  assert.match(shellCalls[0].command, /\$env:RTK_DISABLED=1; rtk ls \}$/)
 })
 
 test('pre-execute prefers the subprocess seam and preserves exit 3', async () => {
@@ -483,13 +484,38 @@ test('dedicated tools omit sandboxPolicy when the host has no service', async ()
   }
 })
 
-test('rtk_stats uses the strict RTK_DB_PATH prelude', async () => {
+test('rtk_stats reads the real global ledger by default without redirecting', async () => {
   const { ctx, registered, shellCalls } = makeCtx()
   apply(ctx)
   await registered.find((tool) => tool.name === 'rtk_stats').execute({ action: 'gain' }, fakeExec())
 
-  assert.ok(shellCalls[0].command.includes(RTK_DB_UNAVAILABLE_MESSAGE))
-  assert.match(shellCalls[0].command, /; exit 1 \}; rtk gain --format text$/)
+  assert.equal(shellCalls[0].command, 'rtk gain --format text')
+  assert.ok(!shellCalls[0].command.includes(RTK_DB_UNAVAILABLE_MESSAGE))
+})
+
+test('rtk_stats respects explicit statsRedirect and dbRedirect options', async () => {
+  for (const config of [{ statsRedirect: true }, { dbRedirect: true }]) {
+    const { ctx, registered, shellCalls } = makeCtx()
+    apply(ctx, config)
+    await registered.find((tool) => tool.name === 'rtk_stats').execute({ action: 'gain' }, fakeExec())
+    assert.ok(shellCalls[0].command.includes(RTK_DB_UNAVAILABLE_MESSAGE))
+    assert.match(shellCalls[0].command, /; exit 1 \}; rtk gain --format text$/)
+  }
+})
+
+test('rtk_stats forwards sandboxPolicy and includes workspace fallback when redirecting', async () => {
+  const sandboxPolicy = {
+    resolve() {
+      return { mode: 'workspace-write', workspaceRoot: 'D:/workspace' }
+    }
+  }
+  const { ctx, registered, shellCalls } = makeCtx({ sandboxPolicy })
+  apply(ctx, { statsRedirect: true })
+  await registered.find((tool) => tool.name === 'rtk_stats').execute({ action: 'gain' }, fakeExec())
+
+  assert.deepEqual(shellCalls[0].sandboxPolicy, { mode: 'workspace-write', workspaceRoot: 'D:/workspace' })
+  assert.ok(shellCalls[0].command.includes('D:/workspace/.dsh-rtk/rtk-history.db'))
+  assert.ok(shellCalls[0].command.includes('sandbox mode: workspace-write'))
 })
 
 test('shadowed pwsh forwards sandboxPolicy to the rewrite probe and execution', async () => {
@@ -576,7 +602,7 @@ test('dbRedirect picks the PowerShell prelude for pwsh and the bash prefix for o
   await handler(pwshExec, async () => 'allow')
   assert.match(pwshExec.arguments.command, /^\$__dshrtk_prev_eap = \$ErrorActionPreference/)
   assert.ok(!pwshExec.arguments.command.includes("RTK_DB_PATH='"), 'pwsh must not get the POSIX prefix')
-  assert.match(pwshExec.arguments.command, /; rtk git status$/)
+  assert.match(pwshExec.arguments.command, /\$env:RTK_DISABLED=1; rtk git status \}$/)
 
   clearRewriteCache()
   const bashExec = { name: 'ops_bash', arguments: { command: 'git status' } }

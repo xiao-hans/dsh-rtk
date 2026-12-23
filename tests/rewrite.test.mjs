@@ -2,12 +2,16 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   RTK_DB_UNAVAILABLE_MESSAGE,
+  RTK_DB_DISABLED_WARNING,
+  resolveWorkspaceRoot,
   resolveSandboxPolicy,
   runRtkRewrite,
   resolveRtkCommand,
   withRtkDbEnv,
   withRtkDbEnvBash,
   clearRewriteCache,
+  rtkDbPath,
+  workspaceRtkDbPath,
   RTK_DISABLED_PREFIX
 } from '../lib/rewrite.js'
 
@@ -179,7 +183,6 @@ test('withRtkDbEnv probes writable candidates with CLM-safe cmdlets only', () =>
   assert.match(wrapped, /rtk-history\.db/)
   assert.match(wrapped, /\$env:TEMP/)
   assert.match(wrapped, /\$env:TMP/)
-  assert.doesNotMatch(wrapped, /workspace.*\.dsh-rtk/i)
   assert.match(wrapped, /\$ErrorActionPreference = 'SilentlyContinue'/)
   assert.match(wrapped, /\$__dshrtk_prev_eap = \$ErrorActionPreference/)
   // A denied candidate must never leak an error record to stderr: every risky
@@ -191,17 +194,63 @@ test('withRtkDbEnv probes writable candidates with CLM-safe cmdlets only', () =>
   // The probe writes then deletes a sibling file; it never opens the DB.
   assert.match(wrapped, /\.dsh-rtk-probe-/)
   assert.match(wrapped, /Remove-Item -LiteralPath \$__dshrtk_probe -Force 2>\$null/)
+  // Existing DB files are append-probed via cmd to catch NTFS ACL denials.
+  assert.match(wrapped, /cmd \/d \/s \/c \('echo\.>> '/)
+  assert.match(wrapped, /if \(\$LASTEXITCODE -ne 0\) \{ continue \}/)
   // Candidate array stays a single legal element list.
   assert.match(wrapped, /@\(.*\) \| Where-Object \{ \$_ \} \| Select-Object -Unique/)
   assert.doesNotMatch(wrapped, /@\(;/)
-  assert.ok(wrapped.endsWith(`; ${command}`))
+  assert.ok(wrapped.endsWith('; rtk gain --format text'))
 })
 
 test('withRtkDbEnv strict prints the unavailability message and exits 1', () => {
-  const wrapped = withRtkDbEnv('rtk gain --format text', { strict: true })
+  const wrapped = withRtkDbEnv('rtk gain --format text', {
+    strict: true,
+    workspaceRoot: 'D:/workspace',
+    sandboxMode: 'workspace-write'
+  })
   assert.ok(wrapped.includes(RTK_DB_UNAVAILABLE_MESSAGE))
   assert.match(wrapped, /if \(-not \$__dshrtk_ok\) \{ Write-Output '/)
   assert.match(wrapped, /; exit 1 \}; rtk gain --format text$/)
+  assert.ok(wrapped.includes(rtkDbPath()), 'diagnostics must list DSH_HOME candidate')
+  assert.ok(wrapped.includes(workspaceRtkDbPath('D:/workspace')), 'diagnostics must list workspace fallback')
+  assert.ok(wrapped.includes('sandbox mode: workspace-write'))
+})
+
+test('withRtkDbEnv orders the workspace fallback before TEMP and after DSH_HOME', () => {
+  const wrapped = withRtkDbEnv('rtk gain --format text', {
+    workspaceRoot: 'D:/workspace',
+    cmdCrossCheck: true
+  })
+  const expected = workspaceRtkDbPath('D:/workspace').replace(/\\/g, '/')
+  const dsh = rtkDbPath().replace(/\\/g, '/')
+  const workspaceAt = wrapped.indexOf(expected)
+  const dshAt = wrapped.indexOf(dsh)
+  assert.ok(workspaceAt > dshAt, 'workspace fallback must come after DSH_HOME')
+  assert.ok(workspaceAt < wrapped.indexOf('$env:TEMP'), 'workspace fallback must come before TEMP')
+  assert.match(wrapped, /cmd \/d \/s \/c \('echo\.> '/, 'cmd cross-check must be present in workspace-write')
+  assert.match(wrapped, /if \(-not \(Test-Path -LiteralPath \$__dshrtk_probe\)\) \{ continue \}/)
+})
+
+test('withRtkDbEnv non-strict never falls back to the default unwritable DB', () => {
+  const wrapped = withRtkDbEnv('rtk ls', { disabledWarning: true })
+  assert.ok(wrapped.includes(RTK_DB_DISABLED_WARNING))
+  assert.ok(wrapped.includes('$env:RTK_DISABLED=1; rtk ls'))
+  assert.ok(!wrapped.includes('Remove-Item Env:\\RTK_DB_PATH -ErrorAction SilentlyContinue; rtk ls'))
+  assert.ok(wrapped.includes(RTK_DB_UNAVAILABLE_MESSAGE))
+})
+
+test('workspaceRtkDbPath and resolveWorkspaceRoot ignore missing or relative roots', () => {
+  assert.equal(workspaceRtkDbPath(undefined), undefined)
+  assert.equal(workspaceRtkDbPath(''), undefined)
+  assert.equal(workspaceRtkDbPath('relative/dir'), undefined)
+  assert.equal(resolveWorkspaceRoot(undefined, undefined), undefined)
+  assert.equal(resolveWorkspaceRoot({}, {}), undefined)
+  assert.equal(resolveWorkspaceRoot({ workspaceRoot: 'D:/from-policy' }, {}), 'D:/from-policy')
+  assert.equal(
+    resolveWorkspaceRoot({}, { agent: { session: { header: { cwd: 'D:/from-session' } } } }),
+    'D:/from-session'
+  )
 })
 
 test('withRtkDbEnv escapes single quotes in the DSH_HOME path', () => {

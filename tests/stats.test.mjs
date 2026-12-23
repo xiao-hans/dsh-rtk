@@ -80,3 +80,29 @@ test('rtk_stats is registered read-only and executes through the shell service',
   assert.match(calls[0].command, /rtk gain --format json$/)
   assert.equal(calls[0].workdir, 'D:/workspace')
 })
+
+test('rtk_stats leaves the default ledger untouched unless statsRedirect is enabled', async () => {
+  const { ctx, services, registered, calls } = harness()
+  services.statsRedirect = false
+  services.sandboxPolicy = { resolve: () => ({ mode: 'danger-full-access' }) }
+  registerRtkStatsTool(ctx, services)
+
+  await registered[0].execute({ action: 'gain' }, { signal: undefined })
+  assert.equal(calls[0].command, 'rtk gain --format text')
+  assert.deepEqual(calls[0].sandboxPolicy, { mode: 'danger-full-access' })
+})
+
+test('rtk_stats uses the strict prelude with workspace fallback when statsRedirect is enabled', async () => {
+  const { ctx, services, registered, calls } = harness()
+  services.statsRedirect = true
+  services.sandboxPolicy = {
+    resolve: () => ({ mode: 'workspace-write', workspaceRoot: 'D:/workspace' })
+  }
+  registerRtkStatsTool(ctx, services)
+
+  await registered[0].execute({ action: 'gain' }, { signal: undefined })
+  assert.match(calls[0].command, /^\$__dshrtk_prev_eap = \$ErrorActionPreference/)
+  assert.ok(calls[0].command.includes('D:/workspace/.dsh-rtk/rtk-history.db'))
+  assert.match(calls[0].command, /; exit 1 \}; rtk gain --format text$/)
+  assert.deepEqual(calls[0].sandboxPolicy, { mode: 'workspace-write', workspaceRoot: 'D:/workspace' })
+})
