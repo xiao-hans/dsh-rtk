@@ -1,69 +1,24 @@
-# dsh-rtk
+<h1 align="center">DSH RTK</h1>
 
-[RTK](https://github.com/rtk-ai/rtk) × DSH 适配插件：让 agent 执行的 shell 命令自动经过 RTK 压缩——同样的信息，更少的 token。
+<p align="center">让 DSH 的终端输出更紧凑，减少无效上下文消耗。</p>
 
-**定位**：插件不 fork、不改写 RTK。命令怎么变形、哪些输出该压缩、哪些命令要拒绝，全部由 RTK 本体决定（`rtk rewrite` 的 registry 是唯一事实源）；本插件只做 DSH 这一侧的接入。
-
-- v0.5.0· MIT · 零运行时依赖（只用 Node 内置模块）
-- 适配：DSH 0.2.1-rc.2（按特性探测，不锁版本）；宿主源码契约另核实过 DSH 0.3.0-rc.5 与 dsh-ops 0.5.11
-- 依赖：RTK 1.3.0+ 在 `PATH` 中（1.2.0 缺少 `recall` 子命令，`rtk_recall` 会友好降级；更早版本 pipe 自动检测格式也可能不同）
-- 平台：Windows 优先（本机实测），macOS / Linux；透明改写支持 PowerShell 与 bash/zsh/sh 类工具，独立 `rtk`/`rtk_stats`/`rtk_recall` 工具的 DB 重定向前奏是 PowerShell 语法（限制见「已知局限」）
+<p align="center">RTK · DSH 插件 · Shell 输出压缩</p>
 
 ---
 
-## 问题
+## 项目介绍
 
-Agent 跑一条 `git status`、`npm test`、`cargo build`，原始输出动辄几千 token，其中大量是重复的、装饰性的、可以推导的信息，而且每条命令都要再付一次。
+DSH RTK 将 [RTK](https://github.com/rtk-ai/rtk) 的命令输出压缩能力接入 DSH。适用于 Git、测试和编译等频繁输出大量信息的日常 Agent 工作流。命令是否可改写及过滤规则均由 RTK 本体决定，插件负责接入、校验和统计。
 
-RTK 是一个单文件 CLI，把这些命令的输出压成紧凑形式（`git status` 只留分支与改动，`cargo build` 只留错误与警告），自带 60+ 命令族的过滤器。
+## 核心功能
 
-DSH 是一个 agent 框架，模型通过工具（`ops_bash`、`pwsh`、自定义 shell 工具）执行命令。
+- 透明命令改写：支持目标 shell 工具，保持原命令语义。
+- 压缩与可见性：减少冗余输出，标识改写或回退。
+- 统计与恢复：使用 rtk_stats 及 rtk_recall 查询节省量并读回隐藏输出。
+- 保护失败与敏感输出；RTK 不可用时按设计放行原命令。
+- 可按工具、会话和配置调整策略；Windows 优先，其他平台的局限见下文。
 
-两者之间缺一层：**在命令真正执行前，把它改写成 `rtk <cmd>`**。这就是 dsh-rtk。
-
-## 它做什么
-
-六件事，可以分别关闭：
-
-1. **透明改写**（默认开启）——在 DSH 的 `tools/pre-execute` 阶段拦截目标 shell 工具，把 `exec.arguments` 里的命令换成一个新的 `exec.arguments` 引用。改写前有一道语义校验：提案必须仍在跑原命令（允许 rtk 已知的无损映射，如 `next build` → `rtk next`），否则退回原命令。模型无感，工具定义不变，会话日志保留原命令。
-2. **awareness 提示**——往系统提示里加一段说明：输出已是完整结果、不要为了"看全量"重跑、逃生门有哪些。若本机存在 `rtk init` 写下的 `RTK.md`，直接注入官方原文（仅把 Claude Code 专有措辞换成 DSH 说法）；找不到就用内置短文。
-3. **显式工具与恢复工具**——`rtk` 执行任意命令并走 RTK；`rtk_stats` 只读地报告省了多少 token（上游 `gain` / `discover` / `session`，以及本地实例 `plugin` 指标）；`rtk_recall`（默认开启，可用 `recallTool: false` 关闭）按 `rtk recall <hash>` 提示里的哈希只读恢复被隐藏的输出行。
-4. **改写可见性**（默认开启）——结果够大时在开头加一行 `[rtk] ran: rtk git status`；语义校验拦下提案时写 `[rtk] fell back: <原命令>`。模型能分辨"这是压缩输出"与"这是原始输出"。
-5. **输出二次压缩**（默认开启，但默认不二次压缩已改写结果）——`tools/post-execute` 阶段把结果文本喂给 `rtk pipe`（stdin 过滤器），按 **UTF-8 字节数**判断阈值、上限与最小节省收益（默认 ≥15% 且 ≥256 字节），只在收益达标时替换。给改写层没覆盖到的普通命令（如重复构建日志）第二次机会；默认跳过已改写或显式 `rtk` 的结果、文件读取工具、JSON/XML、精确源码读取、编译/运行失败诊断和已带 `rtk recall` 恢复提示的输出（原因见「为什么编译错误不送 pipe」）。
-
-## 工作原理
-
-```
-模型调用 ops_bash("git status")
-        │
-        ▼
-tools/pre-execute（透明改写层）
-  ├─ 目标工具？名单内、未被排除、不是插件自有工具
-  ├─ 命令合规？非空、未超长、非 RTK_DISABLED=1、非已是 rtk 形式
-  ▼
-rtk rewrite -- "git status"   ← 改写判断 100% 委托上游 registry（`--` 防 `--help` 被当 flag）
-        │
-        ├── exit 0/3 + 有改写 → 执行 "rtk git status"
-        ├── exit 1            → 原命令执行
-        ├── exit 2 + 消息      → 用该消息阻止执行（pipeline 规则 deny）
-        └── 超时/崩溃/异常     → 原命令执行（绝不阻塞）
-```
-
-**退出码契约**（与 RTK 上游 `hooks/README.md` 一致）：
-
-| `rtk rewrite` 退出码 | 含义 | 插件行为 |
-|---|---|---|
-| 0 | 有改写，allow 规则全覆盖 | 使用改写结果 |
-| 1 | 无改写 | 原样执行 |
-| 2 | deny 命中 | 有消息 → 用消息阻止；无消息 → 交宿主权限体系 |
-| 3 | 有改写，但命中 ask 或 allow 未全覆盖 | `askPolicy: allow`（默认）用改写，宿主审批照常；`block` 放弃改写 |
-
-**两条硬保证**：
-
-- **绝不阻塞**——`rtk` 缺席、探针超时（默认 4s）、输出为空、任何异常，一律回退原命令。
-- **判断交给上游**——复合命令（`&&`、管道）、`exclude_commands`、`RTK_DISABLED=1`、already-rtk 透传，全部由 rtk registry 处理，插件本地零等价逻辑。
-
-## 安装
+## 快速开始
 
 前置：Node 18+（本地开发脚本需 Node 20+ 以使用 `AbortSignal.any`）、DSH 可用、`rtk` 在 `PATH`（推荐 1.3.0+，`rtk --version` 可查）。
 
@@ -167,7 +122,49 @@ dsh --profile my
 | `rtk_recall` (`hash: "1c4b…"`) | `rtk recall <flags> -- '<hash>'`（带 `RTK_DB_PATH` 前缀） | 读取某条 `rtk recall <hash>` 恢复提示对应的内容；仅接受 4–64 位十六进制哈希，或 `list: true` 看列表（`list` 与其余过滤参数互斥）。按 RTK 1.3.0 实测行为拒绝会产生误导偏移的冲突组合：`full`+`from`、`full`+`lines`（`--full` 覆盖它们直接返回全文）以及 `from`+`grep`（`from` 先切未过滤源行再过滤，`grep` 命中数推不出源文件下一行号）；`from`+`lines` 因上游 clap 本身拒绝也拦截。截断提示按模式给出安全参数：`list` 不建议 `from`/`lines`，普通分页建议 `from: <下一行>` 并提示省略 `lines`，带 `grep` 截断只建议加大 `lines`（最大 1000）并保留 `grep`，绝不混用 `from` |
 | `ops_bash("RTK_DISABLED=1 git status")` | 原样 | 单命令逃生门 |
 
-## 与其它工具插件共存
+## 功能详解
+
+六件事，可以分别关闭：
+
+1. **透明改写**（默认开启）——在 DSH 的 `tools/pre-execute` 阶段拦截目标 shell 工具，把 `exec.arguments` 里的命令换成一个新的 `exec.arguments` 引用。改写前有一道语义校验：提案必须仍在跑原命令（允许 rtk 已知的无损映射，如 `next build` → `rtk next`），否则退回原命令。模型无感，工具定义不变，会话日志保留原命令。
+2. **awareness 提示**——往系统提示里加一段说明：输出已是完整结果、不要为了"看全量"重跑、逃生门有哪些。若本机存在 `rtk init` 写下的 `RTK.md`，直接注入官方原文（仅把 Claude Code 专有措辞换成 DSH 说法）；找不到就用内置短文。
+3. **显式工具与恢复工具**——`rtk` 执行任意命令并走 RTK；`rtk_stats` 只读地报告省了多少 token（上游 `gain` / `discover` / `session`，以及本地实例 `plugin` 指标）；`rtk_recall`（默认开启，可用 `recallTool: false` 关闭）按 `rtk recall <hash>` 提示里的哈希只读恢复被隐藏的输出行。
+4. **改写可见性**（默认开启）——结果够大时在开头加一行 `[rtk] ran: rtk git status`；语义校验拦下提案时写 `[rtk] fell back: <原命令>`。模型能分辨"这是压缩输出"与"这是原始输出"。
+5. **输出二次压缩**（默认开启，但默认不二次压缩已改写结果）——`tools/post-execute` 阶段把结果文本喂给 `rtk pipe`（stdin 过滤器），按 **UTF-8 字节数**判断阈值、上限与最小节省收益（默认 ≥15% 且 ≥256 字节），只在收益达标时替换。给改写层没覆盖到的普通命令（如重复构建日志）第二次机会；默认跳过已改写或显式 `rtk` 的结果、文件读取工具、JSON/XML、精确源码读取、编译/运行失败诊断和已带 `rtk recall` 恢复提示的输出（原因见「为什么编译错误不送 pipe」）。
+
+## 工作原理
+
+```
+模型调用 ops_bash("git status")
+        │
+        ▼
+tools/pre-execute（透明改写层）
+  ├─ 目标工具？名单内、未被排除、不是插件自有工具
+  ├─ 命令合规？非空、未超长、非 RTK_DISABLED=1、非已是 rtk 形式
+  ▼
+rtk rewrite -- "git status"   ← 改写判断 100% 委托上游 registry（`--` 防 `--help` 被当 flag）
+        │
+        ├── exit 0/3 + 有改写 → 执行 "rtk git status"
+        ├── exit 1            → 原命令执行
+        ├── exit 2 + 消息      → 用该消息阻止执行（pipeline 规则 deny）
+        └── 超时/崩溃/异常     → 原命令执行（绝不阻塞）
+```
+
+**退出码契约**（与 RTK 上游 `hooks/README.md` 一致）：
+
+| `rtk rewrite` 退出码 | 含义 | 插件行为 |
+|---|---|---|
+| 0 | 有改写，allow 规则全覆盖 | 使用改写结果 |
+| 1 | 无改写 | 原样执行 |
+| 2 | deny 命中 | 有消息 → 用消息阻止；无消息 → 交宿主权限体系 |
+| 3 | 有改写，但命中 ask 或 allow 未全覆盖 | `askPolicy: allow`（默认）用改写，宿主审批照常；`block` 放弃改写 |
+
+**两条硬保证**：
+
+- **绝不阻塞**——`rtk` 缺席、探针超时（默认 4s）、输出为空、任何异常，一律回退原命令。
+- **判断交给上游**——复合命令（`&&`、管道）、`exclude_commands`、`RTK_DISABLED=1`、already-rtk 透传，全部由 rtk registry 处理，插件本地零等价逻辑。
+
+## 宿主工具兼容性
 
 - **不重注册、不遮蔽任何 `ops_*` 工具**——dsh-ops 的工具定义、命名、作用域原样保留。
 - 只挂公共扩展点：`tools/pre-execute`、`agent/created` 和 system prompt section。
@@ -221,7 +218,7 @@ npm run verify:compat         # 只探测、不执行样本命令的 RTK 兼容�
 
 `verify:live` 的 Bash 用例（L6）不再盲用 `PATH` 里的 `bash`（Windows 上常解析到 `C:\Windows\System32\bash.exe` 这个 WSL 启动器——`echo ok` 能跑但里面没有 rtk）：脚本通过 `where git` / `which git` 找到 git 安装目录并向上推导 `<root>/bin/bash.exe`、`<root>/usr/bin/bash.exe` 候选（排除 System32/Sysnative bash），实测候选 bash 内 `command -v rtk && rtk --version` 成功才使用（本机推导为 `D:\Git\bin\bash.exe`，不硬编码路径）。找不到可用 Git Bash 时记为 **SKIP**，打印 `SKIP <用例> (<原因>)`，不计入 PASS 分子/分母；非 PowerShell 环境另将 3 个 `RTK_DB_PATH` 沙箱检查标为 SKIP（非 PS 且无 Git Bash 时输出 `20/20 executed live checks passed (4 SKIP)`；有 Git Bash 时 `23/23 executed live checks passed (3 SKIP)`）。
 
-## 版本
+## 版本记录
 
 - **v0.5.0**：pwsh 遮蔽改为每 agent 单一稳定 wrapper 并监听 `tools/change` 跟随 stock 重注册（修复 jobs 晚挂载后后台不可用与旧 schema），`dbRedirect` 默认 false 时遮蔽 pwsh 不再注入 DB 前奏；`rtk_recall` 拒绝 `full`+`from`/`lines` 与 `from`+`grep` 冲突组合、修正截断提示且不吞取消/AbortError；`verify:live` 从 git 路径推导并实测含 rtk 的 Git Bash，缺席项明确 SKIP 不计 PASS。
 - 保护 javac/rustc/gcc/clang/Java 失败与编译警告输出不被 `rtk pipe` 丢符号；取消与超时分离并新增 `cancelled` 指标；缺 rtk ENOENT 不再冷启 shell seam，区分缺 cwd 故障并保留服务异常兜底；`rtk_recall` 截断给出准确 `from` 偏移；`workingDirectory` 动态 cwd 优先于 `header.cwd`；pre-execute 下游错误只调一次 `next`；类型声明的根导出对齐运行时；`excludeTools: ['pwsh']` 同时取消遮蔽；原生 `pwsh` wrapper 委托 stock 定义保留后台任务与沙箱提权；补文件工具保护、数字表格防误判与 shell seam 方言引号；`subprocess` 改为可选 `ctx.get` 获取。
@@ -232,6 +229,6 @@ npm run verify:compat         # 只探测、不执行样本命令的 RTK 兼容�
 - **v0.3.0**：双模透明改写层（`tools/pre-execute`）、上游退出码契约、动态 shell 工具目标集、删除本地 Windows 兼容映射、`pwsh` 仅按需注册、`rtk rewrite` 经 subprocess seam 直起。
 - **v0.2.0**：agent 作用域遮蔽修复、服务注入重构、管道/PowerShell 开关保护、`RTK_DB_PATH` 沙箱回退。
 
-## 许可证
+## License
 
 [MIT](./LICENSE)
