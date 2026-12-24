@@ -3,11 +3,12 @@ import assert from 'node:assert/strict'
 import {
   RTK_DB_UNAVAILABLE_MESSAGE,
   resolveSandboxPolicy,
+  resolveCommandWorkdir,
+  decideCommandRewrite,
   runRtkRewrite,
   resolveRtkCommand,
   withRtkDbEnv,
   withRtkDbEnvBash,
-  clearRewriteCache,
   RTK_DISABLED_PREFIX
 } from '../lib/rewrite.js'
 
@@ -59,54 +60,47 @@ function shellRt({ stdout = '', stderr = '', exitCode = 0, fail = false } = {}) 
 }
 
 test('runRtkRewrite returns rewritten command with exit code 3 (subprocess path)', async () => {
-  clearRewriteCache()
   const { rt, spawnCalls } = subprocessRt({ stdout: 'rtk git status', exitCode: 3 })
   const outcome = await runRtkRewrite(rt, 'git status')
   assert.deepEqual(outcome, { rewritten: 'rtk git status', exitCode: 3, message: '' })
-  assert.deepEqual(spawnCalls[0].argv, ['rtk', 'rewrite', 'git status'])
+  assert.deepEqual(spawnCalls[0].argv, ['rtk', 'rewrite', '--', 'git status'])
 })
 
 test('runRtkRewrite passes argv and scrubs RTK_REWRITE_HOST from the child env', async () => {
-  clearRewriteCache()
   const { rt, spawnCalls } = subprocessRt({ stdout: 'rtk ls', exitCode: 3 })
   await runRtkRewrite(rt, 'ls', { dshEnv: { RTK_REWRITE_HOST: 'openclaw', DSH_SESSION_ID: 's1' } })
-  assert.deepEqual(spawnCalls[0].argv, ['rtk', 'rewrite', 'ls'])
+  assert.deepEqual(spawnCalls[0].argv, ['rtk', 'rewrite', '--', 'ls'])
   assert.equal(spawnCalls[0].env.RTK_REWRITE_HOST, undefined)
   assert.equal(spawnCalls[0].env.DSH_SESSION_ID, 's1')
 })
 
 test('runRtkRewrite honors exit 1 with no output (no rewrite)', async () => {
-  clearRewriteCache()
   const { rt } = subprocessRt({ stdout: '', stderr: '[rtk] no rule', exitCode: 1 })
   const outcome = await runRtkRewrite(rt, 'not-a-real-command-xyz')
   assert.deepEqual(outcome, { rewritten: null, exitCode: 1, message: '[rtk] no rule' })
 })
 
 test('runRtkRewrite surfaces the deny message for exit 2', async () => {
-  clearRewriteCache()
   const { rt } = subprocessRt({ stdout: '', stderr: 'force push denied', exitCode: 2 })
   const outcome = await runRtkRewrite(rt, 'git push -f')
   assert.deepEqual(outcome, { rewritten: null, exitCode: 2, message: 'force push denied' })
 })
 
 test('runRtkRewrite uses the shell service when no subprocess service exists', async () => {
-  clearRewriteCache()
   const { rt, executeCalls } = shellRt({ stdout: 'rtk git status', exitCode: 3 })
   const outcome = await runRtkRewrite(rt, 'git status')
   assert.equal(outcome.rewritten, 'rtk git status')
   assert.equal(outcome.exitCode, 3)
-  assert.equal(executeCalls[0].command, "rtk rewrite 'git status'")
+  assert.equal(executeCalls[0].command, "rtk rewrite -- 'git status'")
 })
 
 test('runRtkRewrite resolves to null when the shell service explodes', async () => {
-  clearRewriteCache()
   const { rt } = shellRt({ fail: true })
   const outcome = await runRtkRewrite(rt, 'git status')
   assert.equal(outcome, null)
 })
 
 test('runRtkRewrite gives up on a hung rewrite instead of blocking forever', async () => {
-  clearRewriteCache()
   let spawnCalls = 0
   const rt = {
     subprocess: {
@@ -116,26 +110,31 @@ test('runRtkRewrite gives up on a hung rewrite instead of blocking forever', asy
       }
     }
   }
+  let retries = 0
+  rt.shell = { resolve() { retries++ } }
   const outcome = await runRtkRewrite(rt, 'git status', { timeoutMs: 50 })
+  assert.equal(retries, 0)
   assert.equal(outcome, null)
   assert.equal(spawnCalls, 1)
 })
 
-test('runRtkRewrite caches the outcome per command text', async () => {
-  clearRewriteCache()
+test('interrupted rewrite cannot authorize partial stdout', async () => {
+  const { rt } = subprocessRt({ stdout: 'rtk git status', exitCode: null })
+  assert.equal(await resolveRtkCommand(rt, 'git status'), 'git status')
+})
+
+test('runRtkRewrite never caches outcomes across calls or directories', async () => {
   const { rt, spawnCalls } = subprocessRt({ stdout: 'rtk git status', exitCode: 3 })
-  const first = await runRtkRewrite(rt, 'git status')
-  const second = await runRtkRewrite(rt, 'git status')
+  const first = await runRtkRewrite(rt, 'git status', { workdir: 'C:/proj-a' })
+  const second = await runRtkRewrite(rt, 'git status', { workdir: 'C:/proj-b' })
   assert.equal(first.rewritten, 'rtk git status')
   assert.equal(second.rewritten, 'rtk git status')
-  assert.equal(spawnCalls.length, 1, 'second call must be served from cache')
-  clearRewriteCache()
-  await runRtkRewrite(rt, 'git status')
-  assert.equal(spawnCalls.length, 2, 'clearRewriteCache forces a fresh probe')
+  assert.equal(spawnCalls.length, 2, 'no cross-call cache: every call probes rtk fresh')
+  assert.equal(spawnCalls[0].cwd, 'C:/proj-a')
+  assert.equal(spawnCalls[1].cwd, 'C:/proj-b')
 })
 
 test('resolveRtkCommand passes already-rtk commands through without probing', async () => {
-  clearRewriteCache()
   const { rt, spawnCalls } = subprocessRt({ stdout: '', exitCode: 0 })
   const result = await resolveRtkCommand(rt, 'rtk git status')
   assert.equal(result, 'rtk git status')
@@ -143,19 +142,16 @@ test('resolveRtkCommand passes already-rtk commands through without probing', as
 })
 
 test('resolveRtkCommand uses the rewrite outcome for exit 0/3', async () => {
-  clearRewriteCache()
   const { rt } = subprocessRt({ stdout: 'rtk git status', exitCode: 3 })
   assert.equal(await resolveRtkCommand(rt, 'git status'), 'rtk git status')
 })
 
 test('resolveRtkCommand keeps the original when there is no rewrite', async () => {
-  clearRewriteCache()
   const { rt } = subprocessRt({ stdout: '', stderr: 'nope', exitCode: 1 })
   assert.equal(await resolveRtkCommand(rt, 'npm test'), 'npm test')
 })
 
 test('resolveRtkCommand throws the deny message on exit 2 with output', async () => {
-  clearRewriteCache()
   const { rt } = subprocessRt({ stdout: '', stderr: 'no force push', exitCode: 2 })
   await assert.rejects(
     resolveRtkCommand(rt, 'git push -f'),
@@ -164,7 +160,6 @@ test('resolveRtkCommand throws the deny message on exit 2 with output', async ()
 })
 
 test('resolveRtkCommand keeps the original on exit 2 without a message', async () => {
-  clearRewriteCache()
   const { rt } = subprocessRt({ stdout: '', stderr: '', exitCode: 2 })
   assert.equal(await resolveRtkCommand(rt, 'git push -f'), 'git push -f')
 })
@@ -271,7 +266,6 @@ test('resolveSandboxPolicy calls resolve({}) when there is no agent', () => {
 })
 
 test('runRtkRewrite forwards sandboxPolicy on the shell fallback only', async () => {
-  clearRewriteCache()
   const { rt, executeCalls } = shellRt({ stdout: 'rtk git status', exitCode: 3 })
   const policy = { mode: 'danger-full-access' }
   await runRtkRewrite(rt, 'git status', { sandboxPolicy: policy })
@@ -300,4 +294,287 @@ test('RTK_DISABLED_PREFIX matches only the escape hatch marker', () => {
   assert.ok(RTK_DISABLED_PREFIX.test('RTK_DISABLED=1 git diff'))
   assert.ok(RTK_DISABLED_PREFIX.test('RTK_DISABLED = 1 git diff'))
   assert.equal(RTK_DISABLED_PREFIX.test('RTK_DISABLED_FOO=1 git diff'), false)
+})
+
+test('runRtkRewrite reflects permission rule hot-changes immediately (exit 0 -> exit 2)', async () => {
+  // Mirrors RTK 1.3.0 project-local .claude/settings.json allow/deny rules:
+  // project A allows `git status` (exit 0), project B denies it (exit 2),
+  // and editing B's rule to allow must take effect on the very next probe.
+  let ruleExit = 0
+  let ruleMessage = ''
+  const spawnCalls = []
+  const rt = {
+    subprocess: {
+      spawn(spec) {
+        spawnCalls.push(spec)
+        return {
+          done: Promise.resolve({ exitCode: ruleExit }),
+          terminate() {},
+          collected: {
+            stdout: { readFrom: () => ({ text: ruleExit === 0 ? 'rtk git status' : '' }) },
+            stderr: { readFrom: () => ({ text: ruleMessage }) }
+          }
+        }
+      }
+    }
+  }
+  const a = await decideCommandRewrite(rt, 'git status', { workdir: 'C:/projA' })
+  assert.equal(a.action, 'rewrite')
+  ruleExit = 2
+  ruleMessage = 'denied in project B'
+  const b = await decideCommandRewrite(rt, 'git status', { workdir: 'C:/projB' })
+  assert.equal(b.action, 'deny')
+  assert.equal(b.message, 'denied in project B')
+  ruleExit = 0
+  ruleMessage = ''
+  const bAfterEdit = await decideCommandRewrite(rt, 'git status', { workdir: 'C:/projB' })
+  assert.equal(bAfterEdit.action, 'rewrite')
+  assert.equal(spawnCalls.length, 3)
+  assert.deepEqual(spawnCalls.map((c) => c.cwd), ['C:/projA', 'C:/projB', 'C:/projB'])
+})
+
+test('resolveCommandWorkdir resolves workdir and cwd relative to session cwd', async () => {
+  const { resolve: pathResolve, join: pathJoin, basename } = await import('node:path')
+  const base = pathResolve('tmp-session-root')
+  const exec = { agent: { session: { header: { cwd: base } } } }
+  assert.equal(resolveCommandWorkdir({ workdir: 'sub/dir' }, exec), pathJoin(base, 'sub', 'dir'))
+  assert.equal(resolveCommandWorkdir({ cwd: 'other' }, exec), pathJoin(base, 'other'))
+  assert.equal(resolveCommandWorkdir({ workdir: 'w', cwd: 'c' }, exec), pathJoin(base, 'w'))
+  assert.equal(resolveCommandWorkdir({}, exec), base)
+  const abs = resolveCommandWorkdir({ workdir: process.cwd() }, exec)
+  assert.equal(basename(abs), basename(process.cwd()))
+})
+
+test('decideCommandRewrite respects askPolicy, semanticGuard, maxCommandChars and RTK_DISABLED', async () => {
+  // askPolicy block: exit 3 must not rewrite
+  const ask = subprocessRt({ stdout: 'rtk git status', exitCode: 3 })
+  assert.deepEqual(await decideCommandRewrite(ask.rt, 'git status', { askPolicy: 'block' }), { action: 'none', command: 'git status' })
+  assert.equal(ask.spawnCalls.length, 1)
+
+  // semanticGuard: proposal dropping args falls back with reason
+  const lossy = subprocessRt({ stdout: 'rtk pytest', exitCode: 3 })
+  const fb = await decideCommandRewrite(lossy.rt, 'python -m pytest -q', { semanticGuard: true })
+  assert.equal(fb.action, 'fallback')
+  assert.equal(fb.command, 'python -m pytest -q')
+  assert.equal(fb.reason, 'dropped-args')
+
+  // maxCommandChars / RTK_DISABLED / already rtk skip probing entirely
+  const skip = subprocessRt({ stdout: 'rtk x', exitCode: 0 })
+  for (const cmd of ['x'.repeat(20), 'RTK_DISABLED=1 git status', 'rtk git status']) {
+    const d = await decideCommandRewrite(skip.rt, cmd, { maxCommandChars: 10 })
+    assert.equal(d.action, 'none')
+  }
+  assert.equal(skip.spawnCalls.length, 0)
+})
+
+test('runRtkRewrite records timeouts and unavailable metrics', async () => {
+  const { createMetrics } = await import('../lib/metrics.js')
+  const metrics = createMetrics()
+  const hanging = {
+    subprocess: {
+      spawn() {
+        return { done: new Promise(() => {}), terminate() {}, collected: undefined }
+      }
+    }
+  }
+  const timedOut = await runRtkRewrite(hanging, 'git status', { timeoutMs: 20, metrics })
+  assert.equal(timedOut, null)
+  assert.equal(metrics.counters.probes, 1)
+  assert.equal(metrics.counters.timeouts, 1)
+
+  const missing = {
+    subprocess: {
+      spawn() {
+        throw new Error('spawn rtk ENOENT')
+      }
+    }
+  }
+  await runRtkRewrite(missing, 'git status', { metrics })
+  assert.equal(metrics.counters.probes, 2)
+  assert.equal(metrics.counters.unavailable, 1)
+})
+
+test('external abort is distinct from timeout: immediate terminate, cancelled metric, no shell fallback', async () => {
+  const { createMetrics } = await import('../lib/metrics.js')
+  const metrics = createMetrics()
+  let terminated = 0
+  let shellCalls = 0
+  const controller = new AbortController()
+  const rt = {
+    subprocess: {
+      spawn() {
+        return {
+          done: new Promise(() => {}),
+          terminate() { terminated += 1 }
+        }
+      }
+    },
+    shell: {
+      resolve: (r) => r,
+      async execute() {
+        shellCalls += 1
+        throw new Error('must not run')
+      }
+    }
+  }
+  const started = Date.now()
+  const pending = runRtkRewrite(rt, 'git status', { timeoutMs: 5000, signal: controller.signal, metrics })
+  setTimeout(() => controller.abort(), 20)
+  const outcome = await pending
+  const elapsed = Date.now() - started
+  assert.equal(outcome, null)
+  assert.ok(elapsed < 1000, `cancelled probe took too long: ${elapsed}ms`)
+  assert.equal(terminated, 1, 'must terminate the child exactly once on cancel')
+  assert.equal(shellCalls, 0, 'must NOT retry shell on external abort')
+  assert.equal(metrics.counters.cancelled, 1)
+  assert.equal(metrics.counters.timeouts, 0)
+  assert.equal(metrics.counters.errors, 0)
+  assert.equal(metrics.counters.probes, 0, 'a cancelled probe never produced a decision')
+
+  // Pre-aborted signal also never spawns anything.
+  const preAborted = new AbortController()
+  preAborted.abort()
+  let spawns = 0
+  const out2 = await runRtkRewrite({
+    subprocess: { spawn() { spawns += 1; return { done: new Promise(() => {}), terminate() {} } } }
+  }, 'git status', { timeoutMs: 5000, signal: preAborted.signal, metrics })
+  assert.equal(out2, null)
+  assert.equal(spawns, 0)
+  assert.equal(metrics.counters.cancelled, 2)
+  assert.equal(metrics.counters.timeouts, 0)
+})
+
+test('internal timeout is counted as timeout (not cancelled) and never retries shell', async () => {
+  const { createMetrics } = await import('../lib/metrics.js')
+  const metrics = createMetrics()
+  let terminated = 0
+  let shellCalls = 0
+  const rt = {
+    subprocess: {
+      spawn() {
+        return {
+          done: new Promise(() => {}),
+          terminate() { terminated += 1 }
+        }
+      }
+    },
+    shell: {
+      resolve: (r) => r,
+      async execute() { shellCalls += 1 }
+    }
+  }
+  const outcome = await runRtkRewrite(rt, 'git status', { timeoutMs: 25, metrics })
+  assert.equal(outcome, null)
+  assert.equal(terminated, 1)
+  assert.equal(shellCalls, 0)
+  assert.equal(metrics.counters.timeouts, 1)
+  assert.equal(metrics.counters.cancelled, 0)
+})
+
+test('missing rtk binary (ENOENT, existing cwd) does not cold-start shell fallback; cwd fault also skips shell', async () => {
+  const { createMetrics } = await import('../lib/metrics.js')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const metrics = createMetrics()
+  const shellCalls = []
+  const shell = {
+    resolve: (r) => r,
+    async execute(spec) {
+      shellCalls.push(spec)
+      throw new Error('shell must not run')
+    }
+  }
+  const enoent = Object.assign(new Error('spawn rtk ENOENT'), { code: 'ENOENT', syscall: 'spawn rtk', path: 'rtk' })
+
+  // 1. rtk binary absent, cwd exists -> unavailable, no shell retry, fast
+  const t1 = Date.now()
+  const missing = await runRtkRewrite({ subprocess: { spawn() { throw enoent } }, shell }, 'git status', { metrics })
+  assert.equal(missing, null)
+  assert.ok(Date.now() - t1 < 200)
+  assert.equal(shellCalls.length, 0, 'rtk missing must skip shell fallback (no 0.5s pwsh cold start)')
+
+  // 2. cwd missing (also surfaces as ENOENT) -> errors, and still no shell fallback into wrong cwd
+  const nonExistentCwd = join(tmpdir(), 'dsh-rtk-no-such-cwd-' + process.pid + '-' + Date.now(), 'sub')
+  const cwdFault = await runRtkRewrite({ subprocess: { spawn() { throw enoent } }, shell }, 'git status', { workdir: nonExistentCwd, metrics })
+  assert.equal(cwdFault, null)
+  assert.equal(shellCalls.length, 0, 'cwd ENOENT must not fall back to running probe in a different cwd')
+
+  assert.equal(metrics.counters.unavailable, 1)
+  assert.equal(metrics.counters.errors, 1)
+
+  // 3. Generic service failure (non-ENOENT) STILL falls back to shell (service exception fallback preserved).
+  const generic = await runRtkRewrite({
+    subprocess: { spawn() { throw new Error('subprocess service unavailable') } },
+    shell: {
+      resolve: (r) => r,
+      async execute() {
+        return {
+          async result() {
+            return { exitCode: 0, stdout: { text: 'rtk git status' }, stderr: { text: '' } }
+          }
+        }
+      }
+    }
+  }, 'git status', { metrics })
+  assert.deepEqual(generic, { rewritten: 'rtk git status', exitCode: 0, message: '' })
+
+  // 4. Non-rejecting subprocess seam returning exitCode: null + ENOENT on stderr also skips shell.
+  const nullExit = await runRtkRewrite({
+    subprocess: {
+      spawn() {
+        return {
+          done: Promise.resolve({ exitCode: null, signal: null }),
+          terminate() {},
+          collected: { stdout: { readFrom: () => ({ text: '' }) }, stderr: { readFrom: () => ({ text: 'Error: spawn rtk ENOENT' }) } }
+        }
+      }
+    },
+    shell
+  }, 'git status', { metrics })
+  assert.equal(nullExit, null)
+  assert.equal(shellCalls.length, 0)
+})
+
+test('resolveCommandWorkdir prefers dynamic workingDirectory.get over immutable header.cwd', async () => {
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { resolveSessionBaseCwd } = await import('../lib/rewrite.js')
+  const dynamicDir = join(tmpdir(), 'dynamic-session-dir')
+  const initialDir = join(tmpdir(), 'original-header-dir')
+  const exec = { agent: { session: { header: { cwd: initialDir } } } }
+  const wd = {
+    get: (session) => (session === exec.agent.session ? dynamicDir : initialDir),
+    ensure: async () => dynamicDir
+  }
+  assert.equal(resolveCommandWorkdir({}, exec, wd), dynamicDir)
+  assert.equal(resolveCommandWorkdir({ workdir: 'sub' }, exec, wd), join(dynamicDir, 'sub'))
+  assert.equal(resolveCommandWorkdir({ workdir: '  ' }, exec, wd), dynamicDir)
+  assert.equal(resolveCommandWorkdir({ cwd: 'other' }, exec, wd), join(dynamicDir, 'other'))
+  assert.equal(await resolveSessionBaseCwd(exec, wd), dynamicDir)
+  // Without workingDirectory service -> header.cwd fallback.
+  assert.equal(resolveCommandWorkdir({}, exec), initialDir)
+  // workingDirectory throwing never blocks.
+  const throwingWd = { get() { throw new Error('disposed') } }
+  assert.equal(resolveCommandWorkdir({}, exec, throwingWd), initialDir)
+})
+
+test('shell seam quoting follows shell dialect: bash keeps single quotes intact, pwsh doubles them', async () => {
+  const cmds = []
+  const runFor = async (program) => {
+    cmds.length = 0
+    const shell = {
+      program,
+      resolve: (r) => r,
+      async execute(spec) {
+        cmds.push(spec.command)
+        return { async result() { return { exitCode: 0, stdout: { text: 'rtk echo x' }, stderr: { text: '' } } } }
+      }
+    }
+    await runRtkRewrite({ shell }, "echo 'a b'", { workdir: 'D:/w' })
+    return cmds[0]
+  }
+  const bashCmd = await runFor({ dialect: 'bash', executable: 'bash' })
+  const pwshCmd = await runFor({ dialect: 'pwsh', executable: 'pwsh' })
+  assert.equal(bashCmd, "rtk rewrite -- 'echo '\\''a b'\\'''")
+  assert.equal(pwshCmd, "rtk rewrite -- 'echo ''a b'''")
 })

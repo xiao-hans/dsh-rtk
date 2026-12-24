@@ -15,14 +15,19 @@
  */
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { readdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { installPreExecuteRewrite } from '../lib/hook.js'
 import { installPostExecuteLayer, recordRewrite } from '../lib/post-execute.js'
 import { normalizeConfig } from '../lib/config.js'
-import { RTK_DB_UNAVAILABLE_MESSAGE, rtkDbPath, withRtkDbEnv } from '../lib/rewrite.js'
+import { RTK_DB_UNAVAILABLE_MESSAGE, resolveCommandWorkdir, rtkDbPath, runRtkRewrite, withRtkDbEnv } from '../lib/rewrite.js'
+import { registerRtkRecallTool } from '../lib/recall-tool.js'
+import { registerRtkStatsTool } from '../lib/stats-tool.js'
+import { findGitBashWithRtk } from './git-bash.mjs'
+import { createMetrics, snapshotMetrics } from '../lib/metrics.js'
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
 
@@ -216,14 +221,14 @@ const rtkVersion = (() => {
 
 
 let shellAskExit = null
-await check('subprocess seam preserves exit 3; pwsh shell seam collapses it to 1', async () => {
-  const handle = subprocessSeam.spawn({ argv: ['rtk', 'rewrite', 'git status'], cwd: repoRoot, env: {}, graceMs: 2000 })
+await check('subprocess seam preserves exit 3 (with `--`); pwsh shell seam collapses it to 1', async () => {
+  const handle = subprocessSeam.spawn({ argv: ['rtk', 'rewrite', '--', 'git status'], cwd: repoRoot, env: {}, graceMs: 2000 })
   const outcome = await handle.done
   const text = handle.collected.stdout.readFrom(0).text.trim()
   assert.equal(outcome.exitCode, 3, `subprocess exit was ${outcome.exitCode}, expected 3`)
   assert.equal(text, 'rtk git status', `subprocess stdout was ${JSON.stringify(text)}`)
 
-  const viaShell = await shellSeam.execute({ command: "rtk rewrite 'git status'", workdir: repoRoot }).result()
+  const viaShell = await shellSeam.execute({ command: "rtk rewrite -- 'git status'", workdir: repoRoot }).result()
   shellAskExit = viaShell.exitCode
   if (SHELL.label === 'pwsh' || SHELL.label === 'powershell') {
     assert.equal(viaShell.exitCode, 1, `pwsh should collapse exit 3 to 1, got ${viaShell.exitCode}`)
@@ -331,19 +336,177 @@ installPostExecuteLayer(
 assert.equal(postHandlers.length, 1, 'expected exactly one tools/post-execute listener')
 const postExecute = postHandlers[0]
 
-await check('post-execute marks a rewritten result and compresses it with rtk pipe', async () => {
-  const body = Array.from({ length: 300 }, (_, i) => `M src/file${String(i).padStart(3, '0')}.txt`).join(String.fromCharCode(10))
+const noisyLog = Array.from({ length: 300 }, (_, i) => `M src/file${String(i).padStart(3, '0')}.txt`).join('\n') + '\n'
+
+await check('post-execute marks a rewritten result WITHOUT re-compressing by default (compressRewritten=false)', async () => {
   const exec = {
     name: 'ops_bash',
     arguments: Object.freeze({ command: 'git status' }),
     signal: new AbortController().signal
   }
   recordRewrite(exec, { from: 'git status', to: 'rtk git status' })
-  const base = { kind: 'accept', content: [{ type: 'text', text: body }] }
+  const base = { kind: 'accept', content: [{ type: 'text', text: noisyLog }] }
   const decision = await postExecute(exec, { content: base.content, isError: false }, async () => base)
   const text = decision.content[0].text
   assert.ok(text.startsWith('[rtk] ran: rtk git status'), `marker missing: ${text.slice(0, 40)}`)
-  assert.ok(text.length < body.length / 2, `rtk pipe did not compress: ${text.length} vs ${body.length}`)
+  assert.equal(text, '[rtk] ran: rtk git status\n' + noisyLog, 'already-rewritten output must not be piped a second time by default')
+})
+
+await check('post-execute compresses ALREADY-rewritten output with real rtk pipe when compressRewritten=true', async () => {
+  const handlersOptIn = []
+  installPostExecuteLayer(
+    { on: (_e, fn) => handlersOptIn.push(fn), off() {} },
+    { subprocess: subprocessSeam, shellEnv: { collect: () => ({}) } },
+    normalizeConfig({ compressRewritten: true })
+  )
+  const exec = {
+    name: 'ops_bash',
+    arguments: Object.freeze({ command: 'git status' }),
+    signal: new AbortController().signal
+  }
+  recordRewrite(exec, { from: 'git status', to: 'rtk git status' })
+  const base = { kind: 'accept', additionalContexts: ['ctx-note'], content: [{ type: 'text', text: noisyLog }] }
+  const decision = await handlersOptIn[0](exec, { content: base.content, isError: false }, async () => base)
+  const text = decision.content[0].text
+  assert.ok(text.startsWith('[rtk] ran: rtk git status'), `marker missing: ${text.slice(0, 40)}`)
+  assert.ok(text.length < noisyLog.length / 2, `rtk pipe did not compress: ${text.length} vs ${noisyLog.length}`)
+  assert.deepEqual(decision.additionalContexts, ['ctx-note'], 'decision fields beyond content must survive')
+})
+
+await check('post-execute pipes an un-rewritten plain log through real rtk pipe and records byte metrics', async () => {
+  const metrics = createMetrics()
+  const handlersPlain = []
+  installPostExecuteLayer(
+    { on: (_e, fn) => handlersPlain.push(fn), off() {} },
+    { subprocess: subprocessSeam, shellEnv: { collect: () => ({}) }, metrics },
+    normalizeConfig({ compressThresholdBytes: 512 })
+  )
+  const exec = {
+    name: 'ops_bash',
+    arguments: Object.freeze({ command: 'git status --short' }),
+    signal: new AbortController().signal
+  }
+  const base = { kind: 'accept', content: [{ type: 'text', text: noisyLog }] }
+  const decision = await handlersPlain[0](exec, { content: base.content, isError: false }, async () => base)
+  const text = decision.content[0].text
+  assert.ok(text.length < noisyLog.length / 2, `rtk pipe did not compress plain log: ${text.length} vs ${noisyLog.length}`)
+  const snap = snapshotMetrics(metrics)
+  assert.equal(snap.pipe.compressed, 1, `expected 1 accepted pipe, got ${JSON.stringify(snap.pipe)}`)
+  assert.equal(snap.pipe.inputBytes, Buffer.byteLength(noisyLog, 'utf8'))
+  assert.ok(snap.pipe.outputBytes < snap.pipe.inputBytes && snap.pipe.savedBytes > 0)
+})
+
+await check('relative workdir is resolved against session cwd on pre-execute', async () => {
+  const relWorkdir = mkdtempSync(join(tmpdir(), 'dsh-rtk-relwd-'))
+  const sub = join(relWorkdir, 'sub')
+  mkdirSync(sub)
+  try {
+    const exec = {
+      name: 'ops_bash',
+      agent: { session: { header: { cwd: relWorkdir } } },
+      arguments: Object.freeze({ command: 'git status', workdir: 'sub' })
+    }
+    assert.equal(resolveCommandWorkdir(exec.arguments, exec), sub)
+    await runHook(exec)
+  } finally {
+    rmSync(relWorkdir, { recursive: true, force: true })
+  }
+})
+
+await check('no cross-call decision cache: project allow/deny rules and hot edits apply immediately', async () => {
+  const { runRtkRewrite } = await import('../lib/rewrite.js')
+  const baseDir = mkdtempSync(join(tmpdir(), 'dsh-rtk-rules-'))
+  const dirAllow = join(baseDir, 'allow')
+  const dirDeny = join(baseDir, 'deny')
+  for (const [dir, rule] of [[dirAllow, 'allow'], [dirDeny, 'deny']]) {
+    mkdirSync(join(dir, '.claude'), { recursive: true })
+    writeFileSync(join(dir, '.claude', 'settings.json'), JSON.stringify({ permissions: { [rule]: ['Bash(git status)'] } }))
+  }
+  try {
+    const rt = { shell: shellSeam, subprocess: subprocessSeam }
+    const a = await runRtkRewrite(rt, 'git status', { workdir: dirAllow })
+    assert.equal(a?.exitCode, 0, `allow project expected exit 0, got ${JSON.stringify(a)}`)
+    assert.equal(a?.rewritten, 'rtk git status')
+
+    const b = await runRtkRewrite(rt, 'git status', { workdir: dirDeny })
+    assert.equal(b?.exitCode, 2, `deny project expected exit 2, got ${JSON.stringify(b)}`)
+
+    // Hot rule change in project A: allow -> deny, identical command text.
+    writeFileSync(join(dirAllow, '.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Bash(git status)'] } }))
+    const a2 = await runRtkRewrite(rt, 'git status', { workdir: dirAllow })
+    assert.equal(a2?.exitCode, 2, 'hot deny edit must be seen immediately (no stale cache)')
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true })
+  }
+})
+
+await check('leading `--help` is not swallowed by `rtk rewrite` help and passes through unrewritten', async () => {
+  const handle = subprocessSeam.spawn({ argv: ['rtk', 'rewrite', '--', '--help'], cwd: repoRoot, env: {}, graceMs: 2000 })
+  const outcome = await handle.done
+  assert.equal(outcome.exitCode, 1, `expected exit 1 for --help, got ${outcome.exitCode}`)
+  const exec = { name: 'ops_bash', arguments: Object.freeze({ command: '--help' }) }
+  await runHook(exec)
+  assert.equal(exec.arguments.command, '--help')
+})
+
+await check('real rtk pipe recovery hash is readable via rtk_recall through the real shell', async () => {
+  // Build compiler warnings that rtk 1.3+ condenses into a `[+N hidden: rtk recall <hash>]` form.
+  const warnings = Array.from({ length: 200 }, (_, i) =>
+    `warning: unused variable: \`x${i}\`\n --> src/main.rs:${i}:9\n  |\n${i} |     let x${i} = ${i};\n  |         ^\n  |\n  = note: #[warn(unused_variables)] on by default\n`
+  ).join('\n')
+  const pipeHandle = subprocessSeam.spawn({
+    argv: ['rtk', 'pipe'],
+    cwd: repoRoot,
+    env: {},
+    stdio: { stdin: { data: warnings }, stdout: { maxBytes: 4 * 1024 * 1024 }, stderr: { maxBytes: 65536 } },
+    graceMs: 2000
+  })
+  await pipeHandle.done
+  const piped = pipeHandle.collected.stdout.readFrom(0).text
+  const match = piped.match(/rtk recall ([0-9a-f]{4,64})/i)
+  assert.ok(match, `expected an rtk recall recovery hash from real rtk pipe, got: ${piped.slice(-300)}`)
+  const hash = match[1]
+
+  const registered = []
+  registerRtkRecallTool(
+    { tools: { register: (tool) => registered.push(tool) } },
+    { shell: shellSeam, shellEnv: { collect: () => ({}) } }
+  )
+  assert.equal(registered.length, 1)
+  const recallTool = registered[0]
+  const exec = { name: 'rtk_recall', arguments: { hash, lines: 40 }, agent: { session: { header: { cwd: repoRoot } } } }
+  const result = await recallTool.execute({ hash, lines: 40 }, exec)
+  const combined = `${result.stdout.text}\n${result.stderr.text}`
+  assert.equal(result.exitCode, 0, `rtk recall failed: ${combined.slice(0, 400)}`)
+  assert.ok(result.stdout.text.includes('src/main.rs'), `expected hidden warning lines, got: ${result.stdout.text.slice(0, 300)}`)
+  assert.ok(result.stdout.text.trim().split('\n').length >= 20, `expected multiple hidden lines, got: ${result.stdout.text}`)
+
+  // Invalid hashes and mutually exclusive flags are rejected locally, without shelling out.
+  await assert.rejects(() => recallTool.execute({ hash: 'abc' }), /invalid hash/)
+  await assert.rejects(() => recallTool.execute({ hash, from: 2, lines: 3 }), /cannot be combined/)
+})
+
+await check('rtk_stats action `plugin` reports instance counters without calling the shell', async () => {
+  const metrics = createMetrics()
+  metrics.counters.probes = 7
+  metrics.counters.rewritten = 4
+  metrics.counters.pipeInputBytes = 1000
+  metrics.counters.pipeSavedBytes = 600
+  const registered = []
+  registerRtkStatsTool(
+    { tools: { register: (tool) => registered.push(tool) } },
+    { shell: shellSeam, shellEnv: { collect: () => ({}) } },
+    metrics
+  )
+  const before = state.shellCalls
+  const textRes = await registered[0].execute({ action: 'plugin', format: 'text' }, { name: 'rtk_stats' })
+  const jsonRes = await registered[0].execute({ action: 'plugin', format: 'json' }, { name: 'rtk_stats' })
+  assert.equal(state.shellCalls, before, 'local plugin stats must not invoke a shell')
+  assert.equal(textRes.exitCode, 0)
+  assert.ok(textRes.stdout.text.includes('probes: 7'), textRes.stdout.text)
+  const parsed = JSON.parse(jsonRes.stdout.text)
+  assert.equal(parsed.counters.rewritten, 4)
+  assert.equal(parsed.pipe.savedPercent, 60)
 })
 
 await check('post-execute keeps a short result untouched', async () => {
@@ -353,6 +516,149 @@ await check('post-execute keeps a short result untouched', async () => {
   const decision = await postExecute(exec, { content: base.content, isError: false }, async () => base)
   assert.equal(decision, base)
 })
+
+// --- Regression checks from the first full review (M1, M2, M3, L6) ---
+await check('M1 live: 5- and 100-error javac diagnostics never enter real rtk pipe and keep every symbol', async () => {
+  for (const count of [5, 100]) {
+    const javac = Array.from({ length: count }, (_, i) =>
+      `Test.java:${i + 1}: error: cannot find symbol\n        v${i}.compute()\n        ^\n  symbol:   variable v${i}\n  location: class Test`
+    ).join('\n') + `\n${count} errors`
+    let pipeSpawns = 0
+    const spySub = {
+      spawn(spec) {
+        if (spec.argv[1] === 'pipe') pipeSpawns += 1
+        return subprocessSeam.spawn(spec)
+      }
+    }
+    const layerHandlers = []
+    installPostExecuteLayer(
+      { on: (_e, fn) => layerHandlers.push(fn), off() {} },
+      { subprocess: spySub, shellEnv: { collect: () => ({}) } },
+      normalizeConfig({ compressThresholdBytes: 1, compressMinSavingsBytes: 0, compressMinSavingsPercent: 1 })
+    )
+    const exec = { name: 'ops_bash', arguments: { command: 'javac Test.java' } }
+    const base = { kind: 'accept', content: [{ type: 'text', text: javac }] }
+    // Wrapper exits 0 to strip [exit code: N] — text diagnostics must still be protected.
+    const decision = await layerHandlers[0](exec, { content: base.content, isError: false }, async () => base)
+    assert.equal(pipeSpawns, 0, `javac ${count}-error output must not be piped`)
+    assert.equal(decision.content[0].text, javac)
+    assert.ok((decision.content[0].text.match(/symbol:\s+variable/g) || []).length === count)
+  }
+})
+
+await check('M3 live: missing rtk (real ENOENT) and missing cwd skip shell cold start on real subprocess', async () => {
+  const metrics = createMetrics()
+  const shellBefore = state.shellCalls
+  const emptyBinDir = mkdtempSync(join(tmpdir(), 'dsh-rtk-empty-bin-'))
+  try {
+    const t0 = Date.now()
+    const out = await runRtkRewrite(
+      { subprocess: subprocessSeam, shell: shellSeam },
+      'git status',
+      { workdir: repoRoot, timeoutMs: 5000, dshEnv: { PATH: emptyBinDir }, metrics }
+    )
+    const elapsed = Date.now() - t0
+    assert.equal(out, null)
+    assert.ok(elapsed < 1000, `missing-rtk probe took ${elapsed}ms (expected fast fail without pwsh fallback)`)
+    assert.equal(state.shellCalls, shellBefore, 'missing rtk must not trigger shell fallback')
+    assert.equal(metrics.counters.unavailable, 1, JSON.stringify(metrics.counters))
+    assert.equal(metrics.counters.probes, 1)
+
+    const badCwd = join(tmpdir(), 'dsh-rtk-missing-cwd-' + process.pid + '-' + Date.now())
+    const out2 = await runRtkRewrite(
+      { subprocess: subprocessSeam, shell: shellSeam },
+      'git status',
+      { workdir: badCwd, timeoutMs: 5000, metrics }
+    )
+    assert.equal(out2, null)
+    assert.equal(state.shellCalls, shellBefore, 'missing cwd must not fall back to shell in wrong cwd')
+    assert.equal(metrics.counters.errors, 1, JSON.stringify(metrics.counters))
+  } finally {
+    rmSync(emptyBinDir, { recursive: true, force: true })
+  }
+})
+
+await check('M2 live: external abort terminates a real running probe promptly, counts cancelled not timeouts, skips shell', async () => {
+  const metrics = createMetrics()
+  let terminated = 0
+  const spySub = {
+    spawn(spec) {
+      const handle = subprocessSeam.spawn({ ...spec, argv: ['node', '-e', 'setTimeout(() => {}, 60000)'] })
+      return {
+        ...handle,
+        done: handle.done,
+        terminate() { terminated += 1; handle.terminate() }
+      }
+    }
+  }
+  // subprocessSeam argv[0] is node -> rtk rewrite would pass argv[1..] to node, which fails immediately.
+  // So spawn a real sleeping node directly via node:child_process and wrap it in the subprocess shape.
+  const realHandle = {
+    spawn() {
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true })
+      const done = new Promise((resolve) => child.on('close', (code, signal) => resolve({ exitCode: code, signal })))
+      return { done, terminate() { terminated += 1; child.kill() }, collected: { stdout: { readFrom: () => ({ text: '' }) }, stderr: { readFrom: () => ({ text: '' }) } } }
+    }
+  }
+  void spySub
+  const controller = new AbortController()
+  const shellBefore = state.shellCalls
+  const started = Date.now()
+  const pending = runRtkRewrite(
+    { subprocess: realHandle, shell: shellSeam },
+    'git status',
+    { workdir: repoRoot, timeoutMs: 10000, signal: controller.signal, metrics }
+  )
+  setTimeout(() => controller.abort(), 30)
+  const out = await pending
+  const elapsed = Date.now() - started
+  assert.equal(out, null)
+  assert.ok(elapsed < 1500, `cancel took ${elapsed}ms`)
+  assert.ok(terminated >= 1, 'terminate must be called on external abort')
+  assert.equal(state.shellCalls, shellBefore, 'cancel must never retry shell')
+  assert.equal(metrics.counters.cancelled, 1)
+  assert.equal(metrics.counters.timeouts, 0)
+})
+
+// L6 must run in a real MSYS Git Bash with `rtk` reachable, NOT System32 WSL bash.
+const gitBash = findGitBashWithRtk()
+if (!gitBash) {
+  results.push({
+    label: 'L6 live: bash shell seam preserves single quotes in command via rtk rewrite (Git Bash)',
+    ok: true,
+    skipped: true,
+    reason: 'no Git Bash with a working rtk binary found on this machine'
+  })
+} else {
+await check(`L6 live: bash shell seam preserves single quotes in command via rtk rewrite (${gitBash.bashPath})`, async () => {
+  const bashExe = gitBash.bashPath
+  const bashShell = {
+    program: { dialect: 'bash', executable: bashExe },
+    resolve: (r) => r,
+    execute(spec) {
+      state.shellCalls += 1
+      const child = spawn(bashExe, ['-c', spec.command], {
+        cwd: spec.workdir || repoRoot,
+        env: { ...process.env, ...(spec.env || {}), ...(spec.dshEnv || {}) },
+        windowsHide: true
+      })
+      let stdout = '', stderr = ''
+      child.stdout.on('data', (d) => { stdout += d })
+      child.stderr.on('data', (d) => { stderr += d })
+      return {
+        result: () => new Promise((resolve) => child.on('close', (code) => resolve({
+          exitCode: code, signal: null, timedOut: false, aborted: false,
+          stdout: { text: stdout, truncated: false }, stderr: { text: stderr, truncated: false }
+        })))
+      }
+    }
+  }
+  const out = await runRtkRewrite({ shell: bashShell }, "git log --format='%h' -3", { workdir: repoRoot })
+  assert.ok(out, 'bash shell seam rewrite must succeed')
+  assert.equal(out.rewritten, "rtk git log --format='%h' -3", 'single quotes in format string must reach rtk verbatim, stderr: ' + out.message)
+  assert.equal(out.exitCode, 3)
+})
+}
 
 // --- RTK_DB_PATH redirect: full permission and restricted-sandbox behavior ---
 const isPowerShell = SHELL.label === 'pwsh' || SHELL.label === 'powershell'
@@ -430,11 +736,23 @@ if (isPowerShell) {
     })
   })
 } else {
-  console.log(`skip  RTK_DB_PATH sandbox checks (shell=${SHELL.label}, PowerShell required)`)
+  for (const label of [
+    'full permission: strict RTK_DB_PATH prelude exits 0 without SQLite error 14',
+    'sandbox: strict prelude exits 1 with a clear message and clean stderr',
+    'sandbox: non-strict prelude still runs the command and leaves no probe files'
+  ]) {
+    results.push({ label, ok: true, skipped: true, reason: `shell=${SHELL.label}, PowerShell required` })
+  }
 }
 
-const failed = results.filter((r) => !r.ok)
-for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.label}`)
+const skipped = results.filter((r) => r.skipped)
+const executed = results.filter((r) => !r.skipped)
+const failed = executed.filter((r) => !r.ok)
+for (const r of results) {
+  const tag = r.skipped ? 'SKIP' : r.ok ? 'PASS' : 'FAIL'
+  const reason = r.skipped && r.reason ? ` (${r.reason})` : ''
+  console.log(`${tag}  ${r.label}${reason}`)
+}
 
 console.log(`\nshell=${SHELL.label}  rtk=${rtkVersion}  shellExit(ask)=${shellAskExit}`)
 if (baselineText) {
@@ -448,4 +766,4 @@ if (failed.length > 0) {
   for (const f of failed) console.error(`\n${f.label}\n${(f.err && f.err.stack) || f.err}`)
   process.exit(1)
 }
-console.log(`\n${results.length}/${results.length} live checks passed`)
+console.log(`\n${executed.length - failed.length}/${executed.length} executed live checks passed${skipped.length > 0 ? ` (${skipped.length} SKIP)` : ''}`)
