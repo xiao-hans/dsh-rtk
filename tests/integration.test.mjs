@@ -800,7 +800,9 @@ test('L3: runtime package exports match lib/types/index.d.ts declarations and in
   assert.deepEqual(plugin.KNOWN_SHELL_TOOLS, cfgMod.KNOWN_SHELL_TOOLS)
   assert.deepEqual(plugin.KNOWN_FILE_TOOLS, cfgMod.KNOWN_FILE_TOOLS)
   assert.equal(plugin.AWARENESS_TEXT, cfgMod.AWARENESS_TEXT)
+  assert.equal(typeof plugin.buildConfigSchema, 'function')
   assert.ok(!plugin.inject.includes('subprocess'), 'subprocess must be optional so shell fallback works when service absent')
+  assert.ok(!plugin.inject.includes('commands'), 'commands must be optional so headless hosts load cleanly')
   assert.ok(!plugin.inject.includes('sandboxPolicy'))
   assert.ok(!plugin.inject.includes('workingDirectory'))
 })
@@ -1110,4 +1112,177 @@ test('L6: when subprocess service is absent from ctx, plugin loads and rewrites 
   await listeners['tools/pre-execute'][0](exec, async () => ({ kind: 'allow' }))
   assert.equal(exec.arguments.command, 'rtk git status')
   assert.equal(shellCalls.length, 1, 'shell seam fallback ran when subprocess service absent')
+})
+
+test('pre-execute skips run_in_background:true commands and counts backgroundSkipped', async () => {
+  const { ctx, listeners, registered } = makeCtx()
+  let probes = 0
+  ctx.get = (name) => name === 'subprocess' ? {
+    spawn() {
+      probes += 1
+      return {
+        done: Promise.resolve({ exitCode: 3 }),
+        collected: { stdout: { readFrom: () => ({ text: 'rtk npm run dev' }) }, stderr: { readFrom: () => ({ text: '' }) } }
+      }
+    }
+  } : undefined
+  apply(ctx)
+  const bgExec = { name: 'pwsh', arguments: Object.freeze({ command: 'npm run dev', run_in_background: true }) }
+  await listeners['tools/pre-execute'][0](bgExec, async () => ({ kind: 'allow' }))
+  assert.equal(probes, 0, 'background command must not be probed by pre-execute')
+  assert.equal(bgExec.arguments.command, 'npm run dev')
+
+  const stats = registered.find((t) => t.name === 'rtk_stats')
+  const snap = JSON.parse((await stats.execute({ action: 'plugin', format: 'json' }, {})).stdout.text)
+  assert.equal(snap.counters.backgroundSkipped, 1)
+})
+
+test('pre-execute tracks privacy-safe bypassAfterRewrite without storing raw commands', async () => {
+  const { ctx, listeners, registered } = makeCtx()
+  ctx.get = (name) => name === 'subprocess' ? subprocessRt({ stdout: 'rtk git status', exitCode: 3 }).rt.subprocess : undefined
+  apply(ctx)
+  const pre = listeners['tools/pre-execute'][0]
+  const exec1 = { name: 'ops_bash', arguments: Object.freeze({ command: 'git status' }) }
+  await pre(exec1, async () => ({ kind: 'allow' }))
+  assert.equal(exec1.arguments.command, 'rtk git status')
+
+  const exec2 = { name: 'ops_bash', arguments: Object.freeze({ command: 'RTK_DISABLED=1 git status' }) }
+  await pre(exec2, async () => ({ kind: 'allow' }))
+  assert.equal(exec2.arguments.command, 'RTK_DISABLED=1 git status')
+
+  // Repeating bypass must not double-count the consumed entry.
+  const exec3 = { name: 'ops_bash', arguments: Object.freeze({ command: 'RTK_DISABLED=1 git status' }) }
+  await pre(exec3, async () => ({ kind: 'allow' }))
+
+  const stats = registered.find((t) => t.name === 'rtk_stats')
+  const jsonText = (await stats.execute({ action: 'plugin', format: 'json' }, {})).stdout.text
+  const snap = JSON.parse(jsonText)
+  assert.equal(snap.counters.bypassAfterRewrite, 1)
+  assert.doesNotMatch(jsonText, /git status/, 'metrics snapshot must never store command strings')
+})
+
+test('hookAudit:true forwards RTK_HOOK_AUDIT=1 to subprocess and shell fallback while erasing RTK_REWRITE_HOST', async () => {
+  const seenSubEnv = []
+  const { ctx, listeners } = makeCtx()
+  ctx.get = (name) => name === 'subprocess' ? {
+    spawn(req) {
+      seenSubEnv.push(req.env)
+      return {
+        done: Promise.resolve({ exitCode: 1 }),
+        collected: { stdout: { readFrom: () => ({ text: '' }) }, stderr: { readFrom: () => ({ text: '' }) } }
+      }
+    }
+  } : undefined
+  apply(ctx, { hookAudit: true })
+  await listeners['tools/pre-execute'][0]({ name: 'ops_bash', arguments: Object.freeze({ command: 'echo hi' }) }, async () => ({ kind: 'allow' }))
+  assert.equal(seenSubEnv[0].RTK_HOOK_AUDIT, '1')
+  assert.equal(seenSubEnv[0].RTK_REWRITE_HOST, undefined)
+
+  const fb = makeCtx()
+  fb.ctx.get = () => undefined
+  apply(fb.ctx, { hookAudit: true })
+  await fb.listeners['tools/pre-execute'][0]({ name: 'ops_bash', arguments: Object.freeze({ command: 'echo hi' }) }, async () => ({ kind: 'allow' }))
+  assert.equal(fb.shellCalls[0].env.RTK_HOOK_AUDIT, '1')
+  assert.equal(fb.shellCalls[0].env.RTK_REWRITE_HOST, '')
+})
+
+test('bash dialect works on rtk, rtk_stats and rtk_recall without PowerShell prelude syntax', async () => {
+  const bashCalls = []
+  const { ctx, registered } = makeCtx()
+  ctx.shell = {
+    program: { dialect: 'bash', executable: '/bin/bash' },
+    resolve: (r) => r,
+    async execute(spec) {
+      bashCalls.push(spec.command)
+      return { async result() { return { exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 0, stdout: { text: 'ok\n', truncated: false }, stderr: { text: '', truncated: false } } } }
+    }
+  }
+  apply(ctx)
+  await registered.find((t) => t.name === 'rtk').execute({ command: 'git status', description: 'status' }, {})
+  await registered.find((t) => t.name === 'rtk_stats').execute({ action: 'gain' }, {})
+  await registered.find((t) => t.name === 'rtk_recall').execute({ hash: 'abcd1234', grep: "foo'bar" }, {})
+  assert.equal(bashCalls.length, 3)
+  for (const cmd of bashCalls) {
+    assert.doesNotMatch(cmd, /\$__dshrtk_prev_eap/, 'bash command must never include PowerShell prelude')
+  }
+  assert.match(bashCalls[0], /^RTK_DB_PATH='.*' rtk git status$/)
+  assert.match(bashCalls[1], /__dshrtk_ok=0/)
+  assert.match(bashCalls[2], /--grep 'foo'\\''bar'/)
+})
+
+test('live volatile config hot-reloads mode without remounting hooks or pwsh shadow', async () => {
+  let modeVal = 'auto'
+  const modeRef = Object.freeze({ get: () => modeVal })
+  const { ctx, listeners } = makeCtx()
+  let probes = 0
+  ctx.get = (name) => name === 'subprocess' ? {
+    spawn() {
+      probes += 1
+      return {
+        done: Promise.resolve({ exitCode: 3 }),
+        collected: { stdout: { readFrom: () => ({ text: 'rtk git status' }) }, stderr: { readFrom: () => ({ text: '' }) } }
+      }
+    }
+  } : undefined
+  apply(ctx, { mode: modeRef })
+
+  const exec1 = { name: 'ops_bash', arguments: Object.freeze({ command: 'git status' }) }
+  await listeners['tools/pre-execute'][0](exec1, async () => ({ kind: 'allow' }))
+  assert.equal(exec1.arguments.command, 'rtk git status')
+  assert.equal(probes, 1)
+
+  modeVal = 'off'
+  const exec2 = { name: 'ops_bash', arguments: Object.freeze({ command: 'git status' }) }
+  await listeners['tools/pre-execute'][0](exec2, async () => ({ kind: 'allow' }))
+  assert.equal(exec2.arguments.command, 'git status')
+  assert.equal(probes, 1, 'volatile mode=off must stop rewriting immediately')
+})
+
+test('rtk, rtk_stats and rtk_recall expose DSH presentCall / presentResult cards', () => {
+  const { ctx, registered } = makeCtx()
+  apply(ctx)
+  const rtkTool = registered.find((t) => t.name === 'rtk')
+  const statsTool = registered.find((t) => t.name === 'rtk_stats')
+  const recallTool = registered.find((t) => t.name === 'rtk_recall')
+  const rtkCall = rtkTool.presentCall({ command: 'git status', description: 'Status', workdir: 'D:/repo' })
+  assert.deepEqual(rtkCall, { card: 'terminal', title: 'rtk git status', description: 'Status', cwd: 'D:/repo' })
+  const rtkRes = rtkTool.presentResult({}, { content: [{ type: 'text', text: 'clean' }], value: { exitCode: 0 } })
+  assert.deepEqual(rtkRes, { card: 'terminal', output: 'clean', exitCode: 0 })
+  assert.deepEqual(
+    rtkTool.presentResult({}, { content: [{ type: 'text', text: 'clean' }], meta: { exitCode: 0 }, value: { exitCode: 1 } }),
+    { card: 'terminal', output: 'clean', exitCode: 0 },
+    'meta.exitCode must take precedence over value.exitCode (including 0)'
+  )
+  assert.deepEqual(
+    rtkTool.presentResult({}, { content: [{ type: 'text', text: 'clean' }], value: { exitCode: 3 } }),
+    { card: 'terminal', output: 'clean', exitCode: 3 },
+    'fall back to value.exitCode when meta is missing'
+  )
+  assert.deepEqual(
+    rtkTool.presentResult({}, { content: [{ type: 'text', text: 'clean\n' }], isError: false }),
+    { card: 'terminal', output: 'clean\n', exitCode: 0 },
+    'real DSH ToolResult without meta/value defaults exitCode to 0'
+  )
+  assert.deepEqual(
+    rtkTool.presentResult({}, { content: [{ type: 'text', text: 'oops\n[exit code: 2]' }], isError: false }),
+    { card: 'terminal', output: 'oops', exitCode: 2 },
+    'parses trailing [exit code: N] marker when meta/value are absent'
+  )
+  const sigCard = rtkTool.presentResult({}, { content: [{ type: 'text', text: 'aborted\n[killed by signal: SIGTERM]' }], isError: false })
+  assert.deepEqual(sigCard, { card: 'terminal', output: 'aborted', signal: 'SIGTERM' })
+  assert.equal('exitCode' in sigCard, false, 'signal and exitCode must be mutually exclusive')
+  assert.deepEqual(
+    rtkTool.presentResult({}, { content: [{ type: 'text', text: 'plain' }], meta: { exitCode: 7 }, isError: false }),
+    { card: 'terminal', output: 'plain', exitCode: 7 }
+  )
+
+  const statsCall = statsTool.presentCall({ action: 'plugin' })
+  assert.equal(statsCall.card, 'generic')
+  assert.equal(statsCall.title, 'RTK stats · plugin')
+  const statsRes = statsTool.presentResult({}, { content: [{ type: 'text', text: 'ok' }] })
+  assert.deepEqual(statsRes, { card: 'generic', content: [{ type: 'text', text: 'ok' }] })
+
+  const recallCall = recallTool.presentCall({ hash: 'abcd1234' })
+  assert.equal(recallCall.title, 'RTK recall · abcd1234')
+  assert.equal(recallTool.presentCall({ list: true }).title, 'RTK recall · list')
 })

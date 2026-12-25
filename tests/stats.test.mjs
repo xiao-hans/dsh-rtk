@@ -6,28 +6,34 @@ test('gain is the default report and renders text', () => {
   assert.equal(buildRtkStatsCommand({}), 'rtk gain --format text')
 })
 
-test('gain accepts json, project scope and history', () => {
+test('gain accepts json, project scope, history, failures, period and quota', () => {
   assert.equal(
-    buildRtkStatsCommand({ action: 'gain', format: 'json', project: true, history: true }),
-    'rtk gain --format json --project --history'
+    buildRtkStatsCommand({
+      action: 'gain',
+      format: 'json',
+      project: true,
+      history: true,
+      failures: true,
+      period: 'weekly',
+      quota: true
+    }),
+    'rtk gain --format json --project --history --failures --weekly --quota'
   )
 })
 
-test('discover maps project:false to --all and forwards limit/since', () => {
-  assert.equal(
-    buildRtkStatsCommand({ action: 'discover', format: 'json', project: false, limit: 5, since: 7 }),
-    'rtk discover --format json --all --limit 5 --since 7'
-  )
-})
-
-test('session stays text-only instead of silently dropping --format', () => {
-  assert.equal(buildRtkStatsCommand({ action: 'session' }), 'rtk session')
-  assert.throws(() => buildRtkStatsCommand({ action: 'session', format: 'json' }), /text only/)
+test('audit and pipeline map to rtk hook-audit and rtk pipeline subcommands (text-only)', () => {
+  assert.equal(buildRtkStatsCommand({ action: 'audit' }), 'rtk hook-audit')
+  assert.equal(buildRtkStatsCommand({ action: 'audit', since: 14 }), 'rtk hook-audit --since 14')
+  assert.equal(buildRtkStatsCommand({ action: 'pipeline' }), 'rtk pipeline status')
+  assert.equal(buildRtkStatsCommand({ action: 'pipeline', detail: true }), 'rtk pipeline show')
+  assert.throws(() => buildRtkStatsCommand({ action: 'audit', format: 'json' }), /text only/)
+  assert.throws(() => buildRtkStatsCommand({ action: 'pipeline', format: 'json' }), /text only/)
 })
 
 test('invalid arguments are rejected, not forwarded to rtk', () => {
   assert.throws(() => buildRtkStatsCommand({ action: 'reset' }), /invalid action/)
   assert.throws(() => buildRtkStatsCommand({ action: 'gain', format: 'yaml' }), /invalid format/)
+  assert.throws(() => buildRtkStatsCommand({ action: 'gain', period: 'yearly' }), /invalid period/)
   assert.throws(() => buildRtkStatsCommand({ action: 'discover', limit: 0 }), /invalid limit/)
   assert.throws(() => buildRtkStatsCommand({ action: 'discover', since: -1 }), /invalid since/)
 })
@@ -178,4 +184,50 @@ test('L1: rtk_recall workdir resolves against workingDirectory.get dynamic cwd',
   registerRtkRecallTool(ctx, services)
   await registered[0].execute({ hash: 'abcd', workdir: 'sub' }, { signal: undefined, agent: { session: { header: { cwd: 'D:/old-header' } } } })
   assert.equal(seenRequest.workdir, path.join(process.cwd(), 'sub'))
+})
+
+test('discover and session keep original assertions', () => {
+  assert.equal(
+    buildRtkStatsCommand({ action: 'discover', format: 'json', project: false, limit: 5, since: 7 }),
+    'rtk discover --format json --all --limit 5 --since 7'
+  )
+  assert.equal(buildRtkStatsCommand({ action: 'session' }), 'rtk session')
+  assert.throws(() => buildRtkStatsCommand({ action: 'session', format: 'json' }), /text only/)
+})
+
+test('rtk_stats uses non-strict DB prelude for pipeline and audit, strict for gain', async () => {
+  const { ctx, services, registered, calls } = harness()
+  registerRtkStatsTool(ctx, services)
+  const tool = registered[0]
+  await tool.execute({ action: 'gain' }, {})
+  await tool.execute({ action: 'pipeline' }, {})
+  await tool.execute({ action: 'audit', since: 3 }, {})
+  assert.match(calls[0].command, /exit 1/)
+  assert.doesNotMatch(calls[1].command, /exit 1/)
+  assert.doesNotMatch(calls[2].command, /exit 1/)
+  assert.match(calls[1].command, /rtk pipeline status$/)
+  assert.match(calls[2].command, /rtk hook-audit --since 3$/)
+})
+
+test('recall metrics track calls, hits and unavailable counts in plugin stats', async () => {
+  const { createMetrics, formatMetricsText, snapshotMetrics } = await import('../lib/metrics.js')
+  const { registerRtkRecallTool } = await import('../lib/recall-tool.js')
+  const metrics = createMetrics()
+  let reply = { exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 0, stdout: { text: 'ok\n', truncated: false }, stderr: { text: '', truncated: false } }
+  const registered = []
+  const ctx = { tools: { register(def) { registered.push(def); return () => {} } } }
+  const services = {
+    shell: { resolve: (r) => r, async execute() { return { async result() { return reply } } } },
+    shellEnv: { collect: () => ({}) },
+    metrics
+  }
+  registerRtkRecallTool(ctx, services)
+  await registered[0].execute({ hash: 'abcd1234' }, {})
+  reply = { exitCode: 127, signal: null, timedOut: false, aborted: false, timeoutMs: 0, stdout: { text: '', truncated: false }, stderr: { text: 'rtk: command not found', truncated: false } }
+  await registered[0].execute({ hash: 'abcd1234' }, {})
+  const snap = snapshotMetrics(metrics)
+  assert.equal(snap.counters.recallCalls, 2)
+  assert.equal(snap.counters.recallHits, 1)
+  assert.equal(snap.counters.recallUnavailable, 1)
+  assert.match(formatMetricsText(snap), /recall: 2 \(hits: 1, unavailable: 1\)/)
 })

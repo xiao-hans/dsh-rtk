@@ -9,6 +9,7 @@ import {
   resolveRtkCommand,
   withRtkDbEnv,
   withRtkDbEnvBash,
+  withRtkDbEnvForShell,
   RTK_DISABLED_PREFIX
 } from '../lib/rewrite.js'
 
@@ -197,6 +198,39 @@ test('withRtkDbEnv strict prints the unavailability message and exits 1', () => 
   assert.ok(wrapped.includes(RTK_DB_UNAVAILABLE_MESSAGE))
   assert.match(wrapped, /if \(-not \$__dshrtk_ok\) \{ Write-Output '/)
   assert.match(wrapped, /; exit 1 \}; rtk gain --format text$/)
+})
+
+test('withRtkDbEnvForShell bash strict never calls top-level exit and restores env', () => {
+  const bashShell = { program: { dialect: 'bash', executable: 'D:/Git/bin/bash.exe' } }
+  const wrapped = withRtkDbEnvForShell(bashShell, 'rtk gain --format text', { strict: true })
+  assert.ok(wrapped.includes('__dshrtk_ok=0'))
+  assert.ok(wrapped.includes(RTK_DB_UNAVAILABLE_MESSAGE))
+  assert.doesNotMatch(wrapped, /;\s*exit 1\b/)
+  assert.doesNotMatch(wrapped, /^exit /)
+  assert.ok(wrapped.endsWith('(exit "$__dshrtk_rc")'))
+  assert.ok(!wrapped.startsWith("RTK_DB_PATH='"), 'strict bash must use the probe wrapper, not the env prefix')
+  assert.match(wrapped, /__dshrtk_rc=\$\?/)
+  assert.match(wrapped, /unset RTK_DB_PATH/)
+  assert.match(wrapped, /unset __dshrtk_ok __dshrtk_db __dshrtk_dir __dshrtk_probe __dshrtk_prev_db __dshrtk_had_db/)
+})
+
+test('withRtkDbEnvForShell bash strict separates trailing comments with a newline before __dshrtk_rc', () => {
+  const bashShell = { program: { dialect: 'bash', executable: 'D:/Git/bin/bash.exe' } }
+  const wrapped = withRtkDbEnvForShell(bashShell, 'rtk git status # trailing comment', { strict: true })
+  assert.ok(
+    wrapped.includes('rtk git status # trailing comment\n__dshrtk_rc=$?'),
+    'trailing # comment must not swallow exit-code capture or env restoration'
+  )
+  assert.ok(wrapped.endsWith('(exit "$__dshrtk_rc")'))
+})
+
+test('withRtkDbEnvForShell bash non-strict restores RTK_DB_PATH and unsets probe vars', () => {
+  const bashShell = { program: { dialect: 'bash', executable: 'D:/Git/bin/bash.exe' } }
+  const wrapped = withRtkDbEnvForShell(bashShell, 'cd sub && echo ok')
+  assert.match(wrapped, /if \[ "\$__dshrtk_had_db" -eq 1 \]; then export RTK_DB_PATH="\$__dshrtk_prev_db"; else unset RTK_DB_PATH; fi/)
+  assert.match(wrapped, /unset __dshrtk_ok __dshrtk_db __dshrtk_dir __dshrtk_probe __dshrtk_prev_db __dshrtk_had_db/)
+  assert.ok(wrapped.endsWith('(exit "$__dshrtk_rc")'))
+  assert.ok(!wrapped.startsWith("RTK_DB_PATH='"))
 })
 
 test('withRtkDbEnv escapes single quotes in the DSH_HOME path', () => {

@@ -457,3 +457,118 @@ test('post-execute pipe external abort terminates promptly without counting pipe
   assert.equal(snap.counters.pipeTimeouts, 0)
   assert.equal(snap.counters.pipeErrors, 0)
 })
+
+test('non-shell tools without command arg compress and infer -f filter', async () => {
+  const sub = fakeSubprocess('tiny\n')
+  const { handler } = makeLayer({ compressThresholdBytes: 1, compressMinSavingsBytes: 0, compressMinSavingsPercent: 1 }, { subprocess: sub })
+  const text = Array.from({ length: 40 }, (_, i) => `src/file${i}.js:${i + 1}: match foo`).join(NL)
+  for (const name of ['grep', 'ops_grep', 'glob', 'ops_glob']) {
+    const exec = { name, arguments: { pattern: 'foo' } }
+    const result = resultWith(text)
+    await handler(exec, result, nextReturning(accept(result.content)))
+  }
+  assert.deepEqual(
+    sub.calls.map((c) => c.argv),
+    [
+      ['rtk', 'pipe', '-f', 'grep'],
+      ['rtk', 'pipe', '-f', 'grep'],
+      ['rtk', 'pipe', '-f', 'find'],
+      ['rtk', 'pipe', '-f', 'find']
+    ]
+  )
+})
+
+test('extended KNOWN_FILE_TOOLS and own tools are skipped by default', async () => {
+  const text = Array.from({ length: 50 }, (_, i) => `row ${i} ${'data '.repeat(20)}`).join(NL)
+  const protectedNames = [
+    'edit', 'apply_patch', 'str_replace_editor',
+    'ops_read_pdf', 'ops_read_docx', 'ops_read_table', 'ops_diff', 'ops_edit_file', 'ops_replace', 'ops_write_file', 'ops_stat', 'ops_result',
+    'rtk', 'rtk_stats', 'rtk_recall'
+  ]
+  for (const name of protectedNames) {
+    const sub = fakeSubprocess('tiny\n')
+    const { handler } = makeLayer({ compressThresholdBytes: 1, compressMinSavingsBytes: 0, compressMinSavingsPercent: 1 }, { subprocess: sub })
+    const result = resultWith(text)
+    await handler({ name, arguments: { command: 'view' } }, result, nextReturning(accept(result.content)))
+    assert.equal(sub.calls.length, 0, `${name} must be skipped by default`)
+  }
+})
+
+test('compressFileTools:true still skips source-extension args.file_path / args.path / args.paths', async () => {
+  const text = 'plain body without line numbers\n'.repeat(60)
+  for (const args of [{ file_path: 'src/app.js' }, { path: 'Cargo.lock' }, { paths: ['notes.txt', 'lib/index.ts'] }]) {
+    const sub = fakeSubprocess('tiny\n')
+    const { handler } = makeLayer({ ...compressAny, compressFileTools: true }, { subprocess: sub })
+    const result = resultWith(text)
+    await handler({ name: 'ops_read_files', arguments: args }, result, nextReturning(accept(result.content)))
+    assert.equal(sub.calls.length, 0, `expected skip for ${JSON.stringify(args)}`)
+  }
+})
+
+test('inferPipeFilter maps commands, log lines and leaves compound commands unhinted', async () => {
+  const { inferPipeFilter } = await import('../lib/post-execute.js')
+  assert.equal(inferPipeFilter('ops_grep', '', ''), 'grep')
+  assert.equal(inferPipeFilter('glob', '', ''), 'find')
+  assert.equal(inferPipeFilter('ops_bash', 'git log --oneline -20', ''), 'git-log')
+  assert.equal(inferPipeFilter('ops_bash', 'git status', ''), 'git-status')
+  assert.equal(inferPipeFilter('ops_bash', 'git status --short', ''), undefined)
+  assert.equal(inferPipeFilter('ops_bash', 'git status -s', ''), undefined)
+  assert.equal(inferPipeFilter('ops_bash', 'cargo test --workspace', ''), 'cargo-test')
+  assert.equal(inferPipeFilter('ops_bash', 'git log && echo done', ''), undefined)
+  const logBody = Array.from({ length: 8 }, (_, i) => `2026-12-25T10:00:0${i}Z INFO worker processed ${i}`).join(NL)
+  assert.equal(inferPipeFilter('ops_bash', 'my-app', logBody), 'log')
+})
+
+test('runPipe falls back once to plain rtk pipe when -f <filter> exits non-zero without double counting attempts', async () => {
+  const { createMetrics, snapshotMetrics } = await import('../lib/metrics.js')
+  const metrics = createMetrics()
+  const argvs = []
+  const sub = {
+    spawn(req) {
+      argvs.push(req.argv)
+      const isFiltered = req.argv.includes('-f')
+      return {
+        done: Promise.resolve({ exitCode: isFiltered ? 1 : 0 }),
+        collected: { stdout: { readFrom: () => ({ text: isFiltered ? '' : 'compressed\n' }) } }
+      }
+    }
+  }
+  const { handler } = makeLayer({ compressThresholdBytes: 1, compressMinSavingsBytes: 0, compressMinSavingsPercent: 1 }, { subprocess: sub, metrics })
+  const text = Array.from({ length: 40 }, (_, i) => `2026-12-25T10:00:${String(i % 60).padStart(2, '0')}Z INFO batch item ${i}`).join(NL)
+  const result = resultWith(text)
+  const out = await handler({ name: 'ops_bash', arguments: { command: 'my-server' } }, result, nextReturning(accept(result.content)))
+  assert.deepEqual(argvs, [['rtk', 'pipe', '-f', 'log'], ['rtk', 'pipe']])
+  assert.equal(out.content[0].text, 'compressed\n')
+  const snap = snapshotMetrics(metrics)
+  assert.equal(snap.counters.pipeAttempts, 1)
+  assert.equal(snap.counters.pipeCompressed, 1)
+  assert.equal(snap.counters.pipeErrors, 0)
+})
+
+test('runPipe does not retry plain rtk pipe when -f succeeds below the savings floor', async () => {
+  const { createMetrics, snapshotMetrics } = await import('../lib/metrics.js')
+  const metrics = createMetrics()
+  const argvs = []
+  const text = Array.from({ length: 8 }, (_, i) => `2026-12-25T10:00:0${i}Z INFO worker processed ${i}`).join(NL)
+  const sub = {
+    spawn(req) {
+      argvs.push(req.argv)
+      return {
+        done: Promise.resolve({ exitCode: 0 }),
+        collected: { stdout: { readFrom: () => ({ text }) } }
+      }
+    }
+  }
+  const { handler } = makeLayer(
+    { compressThresholdBytes: 1, compressMinSavingsBytes: 0, compressMinSavingsPercent: 50 },
+    { subprocess: sub, metrics }
+  )
+  const result = resultWith(text)
+  const out = await handler({ name: 'ops_bash', arguments: { command: 'my-server' } }, result, nextReturning(accept(result.content)))
+  assert.deepEqual(argvs, [['rtk', 'pipe', '-f', 'log']])
+  assert.equal(out.content[0].text, text)
+  const snap = snapshotMetrics(metrics)
+  assert.equal(snap.counters.pipeAttempts, 1)
+  assert.equal(snap.counters.pipeRejected, 1)
+  assert.equal(snap.counters.pipeCompressed, 0)
+})

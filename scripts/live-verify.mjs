@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { apply } from '../lib/index.js'
 import { installPreExecuteRewrite } from '../lib/hook.js'
 import { installPostExecuteLayer, recordRewrite } from '../lib/post-execute.js'
 import { normalizeConfig } from '../lib/config.js'
@@ -58,6 +59,7 @@ const state = { shellCalls: 0, subprocessCalls: 0 }
 // Real shell seam, shaped like DSH's ctx.shell: resolve(request) + execute(spec)
 // -> execution.result(). dshEnv merges last, matching the host contract.
 const shellSeam = {
+  program: { dialect: SHELL.label === 'bash' ? 'bash' : 'pwsh', executable: SHELL.cmd },
   resolve(request) {
     return request
   },
@@ -658,7 +660,190 @@ await check(`L6 live: bash shell seam preserves single quotes in command via rtk
   assert.equal(out.rewritten, "rtk git log --format='%h' -3", 'single quotes in format string must reach rtk verbatim, stderr: ' + out.message)
   assert.equal(out.exitCode, 3)
 })
+
+await check(`bash dialect: withRtkDbEnvForShell strict & non-strict run cleanly (${gitBash.bashPath})`, async () => {
+  const { withRtkDbEnvForShell } = await import('../lib/rewrite.js')
+  const bashExe = gitBash.bashPath
+  const bashShell = { program: { dialect: 'bash', executable: bashExe } }
+  const runBash = (cmd) => new Promise((resolve) => {
+    const child = spawn(bashExe, ['-c', cmd], { cwd: repoRoot, windowsHide: true })
+    let stdout = '', stderr = ''
+    child.stdout.on('data', (d) => { stdout += d })
+    child.stderr.on('data', (d) => { stderr += d })
+    child.on('close', (code) => resolve({ exitCode: code, stdout, stderr }))
+  })
+  const plain = withRtkDbEnvForShell(bashShell, 'rtk --version')
+  const r1 = await runBash(plain)
+  assert.equal(r1.exitCode, 0, `plain bash failed: ${r1.stderr}`)
+  assert.match(r1.stdout, /rtk \d+\.\d+\.\d+/)
+
+  const strict = withRtkDbEnvForShell(bashShell, 'rtk pipeline status', { strict: true })
+  const r2 = await runBash(strict)
+  assert.equal(r2.exitCode, 0, `strict bash failed: ${r2.stderr}`)
+  assert.match(r2.stdout, /pipeline:/i)
+
+  // Persistent bash runs `eval -- '<command>'` in one resident shell process;
+  // a top-level `exit 1` would kill it. Simulate that host contract twice in
+  // one bash process with every DB candidate blocked by a regular file.
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const blockerDir = mkdtempSync(join(tmpdir(), 'dsh-rtk-bash-'))
+  const blocker = join(blockerDir, 'blocker')
+  writeFileSync(blocker, 'x')
+  const restrictedRoot = join(blocker, 'nope')
+  const prevDshHome = process.env.DSH_HOME
+  const prevRtkDb = process.env.RTK_DB_PATH
+  try {
+    process.env.DSH_HOME = restrictedRoot
+    delete process.env.RTK_DB_PATH
+    const strictWrapped = withRtkDbEnvForShell(bashShell, 'echo MAIN_RAN', { strict: true })
+    const nonStrictWrapped = withRtkDbEnvForShell(bashShell, 'cd . && echo NS_OK')
+    const origDb = `${restrictedRoot}/orig.db`
+    const quoteBash = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`
+    const script = [
+      `export TMPDIR=${quoteBash(restrictedRoot)}`,
+      `export TEMP=${quoteBash(restrictedRoot)}`,
+      `export TMP=${quoteBash(restrictedRoot)}`,
+      'unset RTK_DB_PATH',
+      `eval -- ${quoteBash(strictWrapped)}`,
+      `printf 'STRICT_STATUS=%s\\n' "$?"`,
+      `printf 'AFTER_EVAL\\n'`,
+      '[ -z "${RTK_DB_PATH+x}" ] && printf "CLEAN_DB\\n"',
+      '[ -z "${__dshrtk_ok+x}" ] && printf "CLEAN_OK\\n"',
+      `export RTK_DB_PATH=${quoteBash(origDb)}`,
+      `eval -- ${quoteBash(strictWrapped)}`,
+      `printf 'RESTORED_STATUS=%s\\n' "$?"`,
+      `[ "$RTK_DB_PATH" = ${quoteBash(origDb)} ] && printf 'RESTORED_DB\\n'`,
+      '[ -z "${__dshrtk_ok+x}" ] && printf "RESTORED_OK\\n"',
+      'unset RTK_DB_PATH',
+      `eval -- ${quoteBash(nonStrictWrapped)}`,
+      `printf 'NS_STATUS=%s\\n' "$?"`,
+      `printf 'NS_AFTER\\n'`,
+      '[ -z "${RTK_DB_PATH+x}" ] && printf "NS_CLEAN_DB\\n"',
+      '[ -z "${__dshrtk_ok+x}" ] && printf "NS_CLEAN_OK\\n"'
+    ].join('\n')
+    const r3 = await runBash(script)
+    assert.ok(!r3.stdout.includes('MAIN_RAN'), `strict wrapper must not execute main command: ${r3.stdout}`)
+    assert.match(r3.stdout, /STRICT_STATUS=[1-9]\d*/)
+    assert.match(r3.stdout, /RESTORED_STATUS=[1-9]\d*/)
+    assert.ok(r3.stdout.includes('AFTER_EVAL'), `resident bash must survive strict eval: ${r3.stdout}`)
+    assert.ok(r3.stdout.includes('CLEAN_DB') && r3.stdout.includes('CLEAN_OK'), `strict eval must not leak env: ${r3.stdout}`)
+    assert.ok(r3.stdout.includes('RESTORED_DB') && r3.stdout.includes('RESTORED_OK'), `pre-set RTK_DB_PATH must be restored: ${r3.stdout}`)
+    assert.ok(r3.stdout.includes('NS_OK') && r3.stdout.includes('NS_AFTER'), `non-strict eval must run in current shell: ${r3.stdout}`)
+    assert.match(r3.stdout, /NS_STATUS=0/)
+    assert.ok(r3.stdout.includes('NS_CLEAN_DB') && r3.stdout.includes('NS_CLEAN_OK'), `non-strict eval must not leak env: ${r3.stdout}`)
+    assert.match(r3.stderr, /^$/, `persistent bash wrapper must not emit stderr: ${r3.stderr}`)
+
+    // With TMPDIR/TEMP/TMP and DSH_HOME all blocked, every DB candidate fails:
+    // strict must print the readable message and return rc 1 without killing bash.
+    const blockedScript = [
+      `export TMPDIR=${quoteBash(restrictedRoot)}`,
+      `export TEMP=${quoteBash(restrictedRoot)}`,
+      `export TMP=${quoteBash(restrictedRoot)}`,
+      // Bash on Windows converts /tmp to a native temp dir; force a POSIX-only
+      // candidate so the restricted root is genuinely the last fallback.
+      'unset RTK_DB_PATH',
+      `eval -- ${quoteBash(strictWrapped)}`,
+      `printf 'BLOCKED_STATUS=%s\\n' "$?"`,
+      `printf 'BLOCKED_AFTER\\n'`,
+      '[ -z "${RTK_DB_PATH+x}" ] && printf "BLOCKED_CLEAN_DB\\n"',
+      '[ -z "${__dshrtk_ok+x}" ] && printf "BLOCKED_CLEAN_OK\\n"'
+    ].join('\n')
+    const r4 = await runBash(blockedScript)
+    assert.ok(r4.stdout.includes(RTK_DB_UNAVAILABLE_MESSAGE), `expected strict DB message: ${r4.stdout}`)
+    assert.ok(!r4.stdout.includes('MAIN_RAN'), `strict wrapper must not execute main command: ${r4.stdout}`)
+    assert.match(r4.stdout, /BLOCKED_STATUS=1/)
+    assert.ok(r4.stdout.includes('BLOCKED_AFTER'), `resident bash must survive strict eval: ${r4.stdout}`)
+    assert.ok(r4.stdout.includes('BLOCKED_CLEAN_DB') && r4.stdout.includes('BLOCKED_CLEAN_OK'), `strict eval must not leak env: ${r4.stdout}`)
+    assert.match(r4.stderr, /^$/, `persistent bash wrapper must not emit stderr: ${r4.stderr}`)
+  } finally {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevDshHome
+    if (prevRtkDb === undefined) delete process.env.RTK_DB_PATH
+    else process.env.RTK_DB_PATH = prevRtkDb
+    try { rmSync(blockerDir, { recursive: true, force: true }) } catch {}
+  }
+})
 }
+
+await check('verify.js accepts real rtk rewrites for npx/cat/head/tail', async () => {
+  const { verifyRewrite } = await import('../lib/verify.js')
+  for (const cmd of [
+    'npx tsc --noEmit',
+    'cat package.json',
+    'head -n 20 README.md',
+    'head --lines 3 package.json',
+    'head --lines=3 package.json',
+    'tail --lines 3 package.json',
+    'tail --lines=3 package.json'
+  ]) {
+    const out = await runRtkRewrite({ subprocess: subprocessSeam }, cmd, { workdir: repoRoot })
+    assert.ok(out && (out.exitCode === 0 || out.exitCode === 3) && out.rewritten, `expected rewrite for ${cmd}, got ${JSON.stringify(out)}`)
+    const verdict = verifyRewrite(cmd, out.rewritten)
+    assert.equal(verdict.ok, true, `verifyRewrite rejected ${cmd} -> ${out.rewritten}: ${verdict.reason}`)
+  }
+})
+
+await check('rtk pipe -f log compresses synthetic ISO log lines better than plain rtk pipe', async () => {
+  const logBody = Array.from(
+    { length: 80 },
+    (_, i) => `2026-12-25T10:00:${String(i % 60).padStart(2, '0')}Z INFO  worker[${i % 4}] processed batch item=${i} status=ok duration=12ms`
+  ).join('\n') + '\n'
+  const runPipeArgv = async (argv) => {
+    const h = subprocessSeam.spawn({
+      argv,
+      cwd: repoRoot,
+      stdio: { stdin: { data: logBody }, stdout: { maxBytes: 65536 }, stderr: { maxBytes: 65536 } }
+    })
+    const done = await h.done
+    assert.equal(done.exitCode, 0)
+    return h.collected.stdout.readFrom(0).text
+  }
+  const plainOut = await runPipeArgv(['rtk', 'pipe'])
+  const logOut = await runPipeArgv(['rtk', 'pipe', '-f', 'log'])
+  assert.ok(Buffer.byteLength(logOut, 'utf8') < Buffer.byteLength(plainOut, 'utf8'),
+    `expected -f log (${Buffer.byteLength(logOut)}B) < plain (${Buffer.byteLength(plainOut)}B)`)
+})
+
+await check('pre-execute skips run_in_background:true against live rtk and counts backgroundSkipped', async () => {
+  const listeners = {}
+  const registeredTools = []
+  const metrics = createMetrics()
+  const ctx = {
+    shell: shellSeam,
+    shellEnv: { collect: () => ({}) },
+    systemPrompt: { section() {} },
+    tools: { register: (def) => { registeredTools.push(def); return () => {} } },
+    get: (name) => (name === 'subprocess' ? subprocessSeam : undefined),
+    on(ev, fn) { (listeners[ev] ??= []).push(fn) }
+  }
+  apply(ctx, { metrics })
+  const statsTool = registeredTools.find((t) => t.name === 'rtk_stats')
+  assert.ok(statsTool, 'rtk_stats must be registered')
+  const beforeRes = await statsTool.execute({ action: 'plugin', format: 'json' }, {})
+  const before = JSON.parse(beforeRes.stdout.text)
+  const bgExec = { name: 'pwsh', arguments: Object.freeze({ command: 'git status', run_in_background: true }) }
+  await listeners['tools/pre-execute'][0](bgExec, async () => ({ kind: 'allow' }))
+  assert.equal(bgExec.arguments.command, 'git status')
+  const afterRes = await statsTool.execute({ action: 'plugin', format: 'json' }, {})
+  const after = JSON.parse(afterRes.stdout.text)
+  assert.equal(after.counters.backgroundSkipped, before.counters.backgroundSkipped + 1)
+  assert.equal(after.counters.backgroundSkipped, 1)
+})
+
+await check('rtk_stats pipeline and gain --failures work on live rtk', async () => {
+  const { buildRtkStatsCommand } = await import('../lib/stats-tool.js')
+  for (const args of [{ action: 'pipeline' }, { action: 'gain', failures: true, format: 'text' }]) {
+    const cmd = buildRtkStatsCommand(args)
+    const argv = cmd.split(/\s+/)
+    const h = subprocessSeam.spawn({
+      argv,
+      cwd: repoRoot,
+      stdio: { stdin: 'ignore', stdout: { maxBytes: 65536 }, stderr: { maxBytes: 65536 } }
+    })
+    const done = await h.done
+    assert.equal(done.exitCode, 0, `${cmd} exited ${done.exitCode}: ${h.collected.stderr.readFrom(0).text}`)
+  }
+})
 
 // --- RTK_DB_PATH redirect: full permission and restricted-sandbox behavior ---
 const isPowerShell = SHELL.label === 'pwsh' || SHELL.label === 'powershell'

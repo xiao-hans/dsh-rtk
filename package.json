@@ -1,6 +1,6 @@
 {
   "name": "@xiao-hans/dsh-rtk",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Dual-mode DSH adapter for RTK: transparently rewrites shell tool commands (ops_bash/pwsh/bash/...) through rtk rewrite on tools/pre-execute, with a dedicated rtk tool and awareness prompt. Degrades to a no-op without rtk.",
   "keywords": [
     "dsh",
@@ -23,6 +23,7 @@
     "url": "git+https://github.com/xiao-hans/dsh-rtk.git"
   },
   "license": "MIT",
+  "icon": "./icon.svg",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/types/index.d.ts",
@@ -31,24 +32,41 @@
       "types": "./lib/types/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "lib",
     "scripts",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "icon.svg"
   ],
   "publishConfig": {
     "access": "public"
   },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": ">=3.18.0 <4"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
   "dsh": {
+    "manifestVersion": 1,
+    "engines": {
+      "dsh": ">=0.2.1-rc.2"
+    },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
   },
   "scripts": {
-    "test": "node --test --experimental-test-isolation=none tests/rewrite.test.mjs tests/integration.test.mjs tests/verify.test.mjs tests/post-execute.test.mjs tests/awareness.test.mjs tests/stats.test.mjs tests/schema.test.mjs tests/pwsh-shadow.test.mjs",
+    "test": "node --test --experimental-test-isolation=none tests/rewrite.test.mjs tests/integration.test.mjs tests/verify.test.mjs tests/post-execute.test.mjs tests/awareness.test.mjs tests/stats.test.mjs tests/schema.test.mjs tests/pwsh-shadow.test.mjs tests/commands.test.mjs",
     "verify:live": "node scripts/live-verify.mjs",
     "verify:compat": "node scripts/compat-bench.mjs"
   }

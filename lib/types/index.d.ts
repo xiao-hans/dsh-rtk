@@ -32,6 +32,8 @@ export interface PluginConfig {
   compressMaxBytes?: number
   compressTimeoutMs?: number
   recallTool?: boolean
+  hookAudit?: boolean
+  slashCommands?: boolean
 }
 
 export interface NormalizedConfig {
@@ -59,8 +61,12 @@ export interface NormalizedConfig {
   compressMaxBytes: number
   compressTimeoutMs: number
   recallTool: boolean
+  hookAudit: boolean
+  slashCommands: boolean
 }
 
+export declare const Config: unknown
+export declare function buildConfigSchema(z: unknown): unknown
 export declare function normalizeConfig(config?: PluginConfig | null): NormalizedConfig
 export declare const KNOWN_SHELL_TOOLS: string[]
 export declare const KNOWN_FILE_TOOLS: string[]
